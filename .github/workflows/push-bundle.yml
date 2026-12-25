@@ -1,0 +1,38 @@
+name: Bundle Sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/push-bundle.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and unpack LocalDM v1.4.0 bundle
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o /tmp/bundle.zip "https://aka.doubaocdn.com/s/G130UBnbPn"
+          unzip -q /tmp/bundle.zip -d /tmp/bundle
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a /tmp/bundle/. .
+          rm -f .github/workflows/push-bundle.yml
+      - name: Commit and push
+        run: |
+          git config user.name "taiwanli"
+          git config user.email "taiwanli@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "release: LocalDM v1.4.0 (liquid glass UI, 13 iterations)"
+            git push origin HEAD:main
+          fi
