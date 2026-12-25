@@ -138,6 +138,8 @@ export class TaskRunner extends EventEmitter {
   private readonly recentCaptures = new Map<string, number>();
   /** Wake-up timers for queued tasks with a future scheduledAt. */
   private readonly scheduleTimers = new Map<string, NodeJS.Timeout>();
+  /** Lower-cased absolute savePath -> owning taskId, prevents concurrent tasks sharing a .part path. */
+  private readonly pathReservations = new Map<string, string>();
   private readonly hashIndex: HashIndex;
   private persistTimer: NodeJS.Timeout | null = null;
 
@@ -191,6 +193,10 @@ export class TaskRunner extends EventEmitter {
         }
       }
       this.tasks.set(task.id, task);
+      if (task.status !== 'completed' && task.status !== 'failed' && task.status !== 'cancelled') {
+        const key = this.pathKey(task.savePath);
+        if (!this.pathReservations.has(key)) this.pathReservations.set(key, task.id);
+      }
     }
     if (adjusted) this.persistSoon();
     if (loaded.length) {
@@ -340,6 +346,37 @@ export class TaskRunner extends EventEmitter {
     return this.tasks.get(taskId);
   }
 
+  private pathKey(candidate: string): string {
+    const resolved = path.resolve(candidate);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  private isPathTakenByOther(candidatePath: string, taskId: string): boolean {
+    if (fs.existsSync(candidatePath) || fs.existsSync(`${candidatePath}.part`)) return true;
+    const owner = this.pathReservations.get(this.pathKey(candidatePath));
+    return !!owner && owner !== taskId;
+  }
+
+  private releasePathReservations(taskId: string): void {
+    for (const [key, owner] of this.pathReservations) {
+      if (owner === taskId) this.pathReservations.delete(key);
+    }
+  }
+
+  private reservePath(taskId: string, savePath: string): void {
+    this.releasePathReservations(taskId);
+    this.pathReservations.set(this.pathKey(savePath), taskId);
+  }
+
+  /** Atomically choose a unique destination and reserve it for this task. */
+  private claimSavePath(taskId: string, saveDir: string, proposedName: string): string {
+    const name = uniqueFilename(saveDir, proposedName, (candidate) =>
+      this.isPathTakenByOther(candidate, taskId),
+    );
+    this.reservePath(taskId, path.join(saveDir, name));
+    return name;
+  }
+
   private upsert(task: DownloadTask): DownloadTask {
     const next: DownloadTask = { ...task, updatedAt: new Date().toISOString() };
     this.tasks.set(next.id, next);
@@ -396,6 +433,8 @@ export class TaskRunner extends EventEmitter {
       requestGapMs: preset.requestGapMs,
       probeCooldownMs: preset.probeCooldownMs,
       probeMaxRounds: preset.probeMaxRounds,
+      claimSavePath: (taskId: string, saveDir: string, proposedName: string) =>
+        this.claimSavePath(taskId, saveDir, proposedName),
     };
   }
 
@@ -521,6 +560,7 @@ export class TaskRunner extends EventEmitter {
     } catch {
       /* ignore */
     }
+    this.releasePathReservations(taskId);
     this.scheduleRetry(taskId, error);
   }
 
@@ -539,6 +579,7 @@ export class TaskRunner extends EventEmitter {
           speedBps: 0,
           etaSeconds: null,
         });
+        this.releasePathReservations(taskId);
         this.persistNow();
         this.promoteQueue();
       }
@@ -558,7 +599,10 @@ export class TaskRunner extends EventEmitter {
       retryCount: status === 'completed' ? 0 : current.retryCount ?? 0,
       speedBps: status === 'downloading' ? (current.speedBps ?? 0) : 0,
     });
-    if (status === 'completed' || status === 'cancelled') this.persistNow();
+    if (status === 'completed' || status === 'cancelled') {
+      this.releasePathReservations(taskId);
+      this.persistNow();
+    }
     const settled = status === 'completed' || status === 'cancelled' || status === 'paused';
     if (settled) {
       if (status === 'completed') {
@@ -1172,11 +1216,12 @@ export class TaskRunner extends EventEmitter {
       (platform || isStreamUrl(rawUrl) || isHlsUrl(rawUrl));
     const headers = torrentish ? {} : this.applyAuthHeaders(rawUrl, payload.headers ?? {});
     const mediaTitle = useMedia && payload.title ? sanitizeFilename(payload.title) : '';
+    const taskId = randomUUID();
     let finalName = applyContentTypeExtension(
       useMedia ? `${mediaTitle || filename}` : filename,
       null,
     );
-    finalName = uniqueFilename(saveDir, finalName, (p) => fs.existsSync(p) || fs.existsSync(`${p}.part`));
+    finalName = this.claimSavePath(taskId, saveDir, finalName);
     const repeatRule =
       isValidRecurrenceRule(payload.repeatRule) && payload.repeatRule !== 'none'
         ? payload.repeatRule
@@ -1196,7 +1241,7 @@ export class TaskRunner extends EventEmitter {
       if (next) scheduledAt = next.toISOString();
     }
     const task: DownloadTask = {
-      id: randomUUID(),
+      id: taskId,
       url: rawUrl,
       pageUrl: payload.pageUrl,
       title: payload.title,
@@ -1349,6 +1394,13 @@ export class TaskRunner extends EventEmitter {
         });
         existingIds.add(prepared.task.id);
         this.tasks.set(prepared.task.id, prepared.task);
+        if (
+          prepared.task.status !== 'completed' &&
+          prepared.task.status !== 'failed' &&
+          prepared.task.status !== 'cancelled'
+        ) {
+          this.reservePath(prepared.task.id, prepared.task.savePath);
+        }
         imported += 1;
         if (prepared.remapped) remapped += 1;
         if (prepared.renamedId) renamedIds += 1;
@@ -1405,6 +1457,7 @@ export class TaskRunner extends EventEmitter {
     const failed = [...this.tasks.values()].filter((task) => task.status === 'failed');
     for (const task of failed) {
       this.clearScheduleTimer(task.id);
+      this.releasePathReservations(task.id);
       this.tasks.delete(task.id);
       await deleteTaskLog(task.id);
     }
@@ -1444,6 +1497,7 @@ export class TaskRunner extends EventEmitter {
         this.handleEngineStatus(taskId, status, error);
       },
       onPathResolved: (taskId: string, savePath: string, filename: string) => {
+        this.reservePath(taskId, savePath);
         this.patch(taskId, { savePath, filename });
         logTask(taskId, 'path resolved', savePath);
       },
@@ -1553,6 +1607,7 @@ export class TaskRunner extends EventEmitter {
     this.clearScheduleTimer(taskId);
     this.haltEngines(taskId, true);
     this.patch(taskId, { status: 'cancelled', speedBps: 0, etaSeconds: null, error: undefined });
+    this.releasePathReservations(taskId);
     this.persistNow();
     // Keep cancelling until engines report settle; clear if nothing was running.
     if (
@@ -1625,6 +1680,7 @@ export class TaskRunner extends EventEmitter {
     const sidecarDir = path.join(this.deps.userDataDir, 'tasks');
     for (const task of finished) {
       this.tasks.delete(task.id);
+      this.releasePathReservations(task.id);
       this.pauseRequests.delete(task.id);
       this.finalizing.delete(task.id);
       this.clearScheduleTimer(task.id);
@@ -1662,6 +1718,7 @@ export class TaskRunner extends EventEmitter {
     this.finalizing.delete(taskId);
     this.clearScheduleTimer(taskId);
     this.tasks.delete(taskId);
+    this.releasePathReservations(taskId);
     if (deleteFiles) this.hashIndex.removeTask(taskId);
     this.persistNow();
     this.emit('tasks');

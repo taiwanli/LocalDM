@@ -64,6 +64,11 @@ export interface EngineOptions {
   probeMaxRounds?: number;
   /** Auto-degrade connections on WAF/rate-limit (567/403/429…). */
   adaptiveDegrade?: boolean;
+  /**
+   * Atomically pick and reserve a unique destination name for this task.
+   * TaskRunner uses it so concurrent tasks with the same URL/filename never share a save path.
+   */
+  claimSavePath?: (taskId: string, saveDir: string, proposedName: string) => string;
 }
 
 export function planSegments(
@@ -590,9 +595,11 @@ export class RangeEngine {
           resolvedName = probe.filename;
         }
         resolvedName = applyContentTypeExtension(resolvedName, probe.contentType);
-        resolvedName = uniqueFilename(saveDir, resolvedName, (p) => {
-          return fs.existsSync(p) || fs.existsSync(`${p}.part`);
-        });
+        resolvedName = options.claimSavePath
+          ? options.claimSavePath(task.id, saveDir, resolvedName)
+          : uniqueFilename(saveDir, resolvedName, (p) => {
+              return fs.existsSync(p) || fs.existsSync(`${p}.part`);
+            });
         resolvedPath = path.join(saveDir, resolvedName);
         if (resolvedPath !== task.savePath) {
           callbacks.onPathResolved?.(task.id, resolvedPath, resolvedName);

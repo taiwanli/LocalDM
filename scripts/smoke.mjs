@@ -6,9 +6,19 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tsx = path.join(root, 'node_modules', 'tsx', 'cli.mjs');
 
 // Compile-free run via tsc project output
-function run(cmd, args) {
-  console.log(`> ${cmd} ${args.join(' ')}`);
-  const result = spawnSync(cmd, args, { cwd: root, stdio: 'inherit', shell: true });
+function run(cmd, args, timeoutMs = 180000) {
+  const label = args.length > 4 ? `${args.slice(0, 2).join(' ')} ... (${args.length} args)` : args.join(' ');
+  console.log(`> ${cmd} ${label}`);
+  const result = spawnSync(cmd, args, {
+    cwd: root,
+    stdio: 'inherit',
+    shell: true,
+    timeout: timeoutMs,
+  });
+  if (result.error) {
+    console.error(`[smoke] ${cmd} ${label} failed: ${result.error.message}`);
+    process.exit(1);
+  }
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
