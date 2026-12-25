@@ -260,9 +260,21 @@ function runCommand(command: string, args: string[], timeoutMs: number): Promise
 export async function extractZip(zipPath: string, destDir: string): Promise<void> {
   await fsp.mkdir(destDir, { recursive: true });
   if (process.platform === 'win32') {
+    // bsdtar ships with Windows 10 1803+ and reports failures via exit code.
+    // Expand-Archive can exit 0 while silently skipping nested entries on some hosts.
+    try {
+      await runCommand('tar.exe', ['-xf', zipPath, '-C', destDir], 300_000);
+      return;
+    } catch {
+      // Older Windows builds without tar.exe: fall back to .NET ZipFile with terminating errors.
+      await fsp.rm(destDir, { recursive: true, force: true });
+      await fsp.mkdir(destDir, { recursive: true });
+    }
     const escapedZip = zipPath.replace(/'/g, "''");
     const escapedDest = destDir.replace(/'/g, "''");
-    const script = `Expand-Archive -LiteralPath '${escapedZip}' -DestinationPath '${escapedDest}' -Force`;
+    const script =
+      `$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; ` +
+      `[System.IO.Compression.ZipFile]::ExtractToDirectory('${escapedZip}', '${escapedDest}')`;
     await runCommand(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', script],
