@@ -25,14 +25,16 @@ jobs:
           find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
           cp -a /tmp/bundle/. .
           rm -f .github/workflows/push-bundle.yml
-      - name: Commit and push
+          rm -f .github/workflows/release.yml
+      - name: Commit and push release branch
         run: |
           git config user.name "taiwanli"
           git config user.email "taiwanli@users.noreply.github.com"
+          git checkout -B release/v1.4.0
           git add -A
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
             git commit -m "release: LocalDM v1.4.0 (liquid glass UI, 13 iterations)"
-            git push origin HEAD:main
+            git push --force origin HEAD:refs/heads/release/v1.4.0
           fi
