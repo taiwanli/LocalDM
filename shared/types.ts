@@ -29,6 +29,89 @@ export type MediaKind =
   | 'torrent'
   | 'magnet';
 
+/** Queue priority: 0 = high, 1 = normal (default), 2 = low. Lower number starts first. */
+export type TaskPriority = 0 | 1 | 2;
+
+export const TASK_PRIORITY_LABELS: Record<TaskPriority, string> = {
+  0: '高',
+  1: '普通',
+  2: '低',
+};
+
+export function normalizeTaskPriority(value: unknown): TaskPriority {
+  return value === 0 || value === 2 ? value : 1;
+}
+
+/** Action taken after every unfinished task has settled and at least one completed. */
+export type AfterAllCompleteAction = 'none' | 'sleep' | 'hibernate' | 'shutdown' | 'quit';
+
+export const AFTER_ALL_COMPLETE_LABELS: Record<AfterAllCompleteAction, string> = {
+  none: '不执行',
+  sleep: '睡眠',
+  hibernate: '休眠',
+  shutdown: '关机（60 秒倒计时）',
+  quit: '退出 LocalDM',
+};
+
+/** What to do when the same URL is added again. */
+export type DuplicatePolicy = 'ask' | 'skip' | 'copy' | 'overwrite';
+
+export const DUPLICATE_POLICY_LABELS: Record<DuplicatePolicy, string> = {
+  ask: '每次询问',
+  skip: '跳过重复链接',
+  copy: '新建副本（另存为）',
+  overwrite: '覆盖旧任务与文件',
+};
+
+export type AppLanguage = 'zh' | 'en';
+
+export const APP_LANGUAGE_LABELS: Record<AppLanguage, string> = {
+  zh: '简体中文',
+  en: 'English',
+};
+
+/** Update channel: stable only, or include prereleases. */
+export type UpdateChannel = 'stable' | 'prerelease';
+
+export const UPDATE_CHANNEL_LABELS: Record<UpdateChannel, string> = {
+  stable: '稳定版',
+  prerelease: '预发布版（含 Beta）',
+};
+
+/** Recurring schedule rule for a task. */
+export type RecurrenceRule = 'none' | 'daily' | 'weekdays' | 'weekly';
+
+export const RECURRENCE_LABELS: Record<RecurrenceRule, string> = {
+  none: '不重复',
+  daily: '每天',
+  weekdays: '仅工作日',
+  weekly: '每周',
+};
+
+export const WEEKDAY_LABELS: Record<number, string> = {
+  0: '周日',
+  1: '周一',
+  2: '周二',
+  3: '周三',
+  4: '周四',
+  5: '周五',
+  6: '周六',
+};
+
+/** Audio conversion target when downloading audio-only media. */
+export type MediaAudioFormat = '' | 'mp3' | 'm4a' | 'opus' | 'flac' | 'wav';
+
+export const MEDIA_AUDIO_FORMAT_LABELS: Record<MediaAudioFormat, string> = {
+  '': '保持原格式',
+  mp3: 'MP3',
+  m4a: 'M4A',
+  opus: 'Opus',
+  flac: 'FLAC',
+  wav: 'WAV',
+};
+
+export type ChecksumStatus = 'pending' | 'passed' | 'mismatch' | 'error';
+
 export type MediaQuality =
   | 'best'
   | '2160'
@@ -189,6 +272,33 @@ export interface DownloadTask {
   retryCount?: number;
   /** Live connection budget after adaptive degradation (engine may lower this). */
   effectiveConnections?: number;
+  /** Queue priority; missing means normal (1). */
+  priority?: TaskPriority;
+  /** Expected SHA-256 (64 hex chars) supplied by the user; verified after completion. */
+  expectedSha256?: string;
+  /** Actual SHA-256 computed after the download completes. */
+  sha256?: string;
+  /** Result of comparing sha256 with expectedSha256 (only set when expectedSha256 exists). */
+  checksumStatus?: ChecksumStatus;
+  /** Directory tasks write a checksums.txt manifest; this counts the files hashed. */
+  checksumFiles?: number;
+  /** ISO time before which a queued task must not start. */
+  scheduledAt?: string;
+  /** Recurring schedule: when set, completion spawns the next occurrence. */
+  repeatRule?: RecurrenceRule;
+  /** 0 (Sunday) – 6 (Saturday) for repeatRule === 'weekly'. */
+  repeatWeekday?: number;
+  /** Local time "HH:mm" for recurring runs. */
+  repeatTime?: string;
+  /** When true, a missed recurring run starts as soon as possible; otherwise it skips to the next slot. */
+  repeatCatchUp?: boolean;
+  /** yt-dlp options: download/embed subtitles and thumbnail, plus optional audio conversion. */
+  mediaSubtitles?: boolean;
+  mediaThumbnail?: boolean;
+  mediaAudioFormat?: MediaAudioFormat;
+  /** Set when the finished file has the same SHA-256 as an earlier completed task. */
+  duplicateOfTaskId?: string;
+  duplicateCount?: number;
   error?: string;
   createdAt: string;
   updatedAt: string;
@@ -219,6 +329,23 @@ export interface CapturePayload {
   saveDir?: string;
   /** Create task paused without auto-start. */
   startPaused?: boolean;
+  /** Optional SHA-256 expected by the user for post-download verification. */
+  expectedSha256?: string;
+  /** Queue priority: 0 high, 1 normal, 2 low. */
+  priority?: TaskPriority;
+  /** ISO time before which the task stays queued. */
+  scheduledAt?: string;
+  /** Recurring schedule metadata. */
+  repeatRule?: RecurrenceRule;
+  repeatWeekday?: number;
+  repeatTime?: string;
+  repeatCatchUp?: boolean;
+  /** yt-dlp extra output options. */
+  mediaSubtitles?: boolean;
+  mediaThumbnail?: boolean;
+  mediaAudioFormat?: MediaAudioFormat;
+  /** Preferred yt-dlp quality when creating the task. */
+  mediaQuality?: MediaQuality;
 }
 
 export interface AppSettings {
@@ -285,8 +412,46 @@ export interface AppSettings {
   proxyPass: string;
   /** Launch hidden to tray at login. */
   autoLaunch: boolean;
+  /** Move completed files into archiveDir. */
+  archiveOnComplete: boolean;
+  /** Destination directory for completed file archiving; empty disables moving. */
+  archiveDir: string;
+  /** Action to run once every task has settled (after at least one completed). */
+  afterAllComplete: AfterAllCompleteAction;
+  /** Behavior when a link that already exists in the list is added again. */
+  duplicatePolicy: DuplicatePolicy;
+  /** Apply scheduleLimitBps during the [scheduleStart, scheduleEnd) local-time window. */
+  scheduleEnabled: boolean;
+  /** HH:mm local time when the throttled window starts (may cross midnight). */
+  scheduleStart: string;
+  /** HH:mm local time when the throttled window ends. */
+  scheduleEnd: string;
+  /** Global speed cap (bytes/s) used inside the schedule window; 0 = disabled. */
+  scheduleLimitBps: number;
+  /** UI language. */
+  language: AppLanguage;
+  /** Update channel: stable or prerelease. */
+  updateChannel: UpdateChannel;
+  /** Periodically check GitHub Releases in the background at startup. */
+  updateAutoCheck: boolean;
+  /** Automatically download and verify a newer release when one is found. */
+  updateAutoDownload: boolean;
+  /** Global yt-dlp defaults: subtitles, thumbnail, audio format. */
+  mediaSubtitles: boolean;
+  mediaThumbnail: boolean;
+  mediaAudioFormat: MediaAudioFormat;
+  /** Hosts (one per line, e.g. example.com or *.example.com) that bypass the proxy. */
+  proxyBypassDomains: string;
+  /** Local API read-only mode: reject all mutating requests. */
+  apiReadOnly: boolean;
+  /** Global shortcut to show/hide the main window (Electron accelerator, empty = disabled). */
+  hotkeyShowWindow: string;
+  /** Global shortcut to pause/resume all tasks (Electron accelerator, empty = disabled). */
+  hotkeyPauseAll: string;
   /** First-run onboarding has been completed or skipped. */
   onboardingDone?: boolean;
+  /** 减少透明效果：关闭折射与背景模糊，使用更实的表面。 */
+  reduceTransparency?: boolean;
 }
 
 export interface EngineHealth {
@@ -348,7 +513,27 @@ export const DEFAULT_SETTINGS: AppSettings = {
   proxyUser: '',
   proxyPass: '',
   autoLaunch: false,
+  archiveOnComplete: false,
+  archiveDir: '',
+  afterAllComplete: 'none',
+  duplicatePolicy: 'ask',
+  scheduleEnabled: false,
+  scheduleStart: '09:00',
+  scheduleEnd: '18:00',
+  scheduleLimitBps: 0,
+  language: 'zh',
+  updateChannel: 'stable',
+  updateAutoCheck: true,
+  updateAutoDownload: false,
+  mediaSubtitles: false,
+  mediaThumbnail: false,
+  mediaAudioFormat: '',
+  proxyBypassDomains: '',
+  apiReadOnly: false,
+  hotkeyShowWindow: '',
+  hotkeyPauseAll: '',
   onboardingDone: false,
+  reduceTransparency: false,
 };
 
 export const CATEGORY_LABELS: Record<Category, string> = {

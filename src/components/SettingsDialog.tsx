@@ -1,18 +1,39 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { SegmentedControl } from 'glisse';
+import { motion } from 'motion/react';
+import { SPRING_SNAPPY } from '../utils/motion';
 import type {
   AccentPreference,
+  AfterAllCompleteAction,
+  AppLanguage,
   AppSettings,
   DownloadMode,
+  DuplicatePolicy,
+  MediaAudioFormat,
   MediaQuality,
   ThemePreference,
+  UpdateChannel,
 } from '@shared/types';
 import {
   ACCENT_LABELS,
+  AFTER_ALL_COMPLETE_LABELS,
+  APP_LANGUAGE_LABELS,
+  DUPLICATE_POLICY_LABELS,
   DOWNLOAD_MODE_LABELS,
   DOWNLOAD_MODE_PRESETS,
+  MEDIA_AUDIO_FORMAT_LABELS,
   MEDIA_QUALITY_LABELS,
+  UPDATE_CHANNEL_LABELS,
 } from '@shared/types';
+import type { ApiAuditEntry, ProxyTestResult, TaskImportResult } from '@shared/ipc';
+import type { ToolInfo, ToolKind, ToolProgress } from '@shared/tools';
+import { TOOL_SETTINGS_KEYS } from '@shared/tools';
 import { buildProxyUrl, parseProxyUrl } from '@shared/proxy';
+import { formatBytes } from '../utils/format';
+import { t } from '../i18n';
+import { DialogShell } from './ui/DialogShell';
+import { AppButton } from './ui/AppButton';
+import { Icon } from './ui/Icon';
 
 interface Props {
   settings: AppSettings;
@@ -21,6 +42,16 @@ interface Props {
   extensionHint?: string;
   extensionConnected?: boolean;
   onOpenLogs?: () => void;
+  onChooseDirectory?: () => Promise<string | null>;
+  onExportSettings?: () => Promise<string | null>;
+  onImportSettings?: () => Promise<AppSettings | null>;
+  onResetSettings?: () => Promise<AppSettings | null>;
+  onExportDiagnostics?: () => Promise<string | null>;
+  onSettingsReplaced?: (settings: AppSettings) => void;
+  onTestProxy?: (proxyUrl: string) => Promise<ProxyTestResult>;
+  onResetApiToken?: () => Promise<string>;
+  onExportTasks?: () => Promise<string | null>;
+  onImportTasks?: () => Promise<TaskImportResult | null>;
 }
 
 type PanelId = 'general' | 'advanced' | 'system';
@@ -49,6 +80,16 @@ export function SettingsDialog({
   extensionHint,
   extensionConnected,
   onOpenLogs,
+  onChooseDirectory,
+  onExportSettings,
+  onImportSettings,
+  onResetSettings,
+  onExportDiagnostics,
+  onSettingsReplaced,
+  onTestProxy,
+  onResetApiToken,
+  onExportTasks,
+  onImportTasks,
 }: Props) {
   const [draft, setDraft] = useState<AppSettings>({
     ...settings,
@@ -74,10 +115,24 @@ export function SettingsDialog({
     downloadMode: (settings.downloadMode || 'adaptive') as DownloadMode,
     askVideoQuality: Boolean(settings.askVideoQuality),
     useNativeHls: settings.useNativeHls !== false,
+    archiveOnComplete: Boolean(settings.archiveOnComplete),
+    archiveDir: settings.archiveDir || '',
+    afterAllComplete: settings.afterAllComplete || 'none',
+    duplicatePolicy: settings.duplicatePolicy || 'ask',
+    scheduleEnabled: Boolean(settings.scheduleEnabled),
+    scheduleStart: settings.scheduleStart || '09:00',
+    scheduleEnd: settings.scheduleEnd || '18:00',
+    scheduleLimitBps: settings.scheduleLimitBps || 0,
+    language: settings.language || 'zh',
+    reduceTransparency: Boolean(settings.reduceTransparency),
   });
   const [panel, setPanel] = useState<PanelId>('general');
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [proxyTestBusy, setProxyTestBusy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<string | null>(null);
+  const [apiTokenValue, setApiTokenValue] = useState<string>('');
+  const [auditEntries, setAuditEntries] = useState<ApiAuditEntry[] | null>(null);
 
   const proxyDisplay = useMemo(
     () =>
@@ -95,6 +150,15 @@ export function SettingsDialog({
   const update = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     setDraft((prev) => ({ ...prev, [key]: value }));
   };
+
+  useEffect(() => {
+    if (panel !== 'system' || !window.localdm?.getApiAudit) return;
+    if (auditEntries !== null) return;
+    void window.localdm
+      .getApiAudit()
+      .then((entries) => setAuditEntries(entries))
+      .catch(() => setAuditEntries([]));
+  }, [panel, auditEntries]);
 
   const handleSubmit = async () => {
     setSaving(true);
@@ -142,6 +206,26 @@ export function SettingsDialog({
         downloadMode: draft.downloadMode || 'adaptive',
         askVideoQuality: draft.askVideoQuality,
         useNativeHls: draft.useNativeHls,
+        archiveOnComplete: draft.archiveOnComplete,
+        archiveDir: draft.archiveDir.trim(),
+        afterAllComplete: draft.afterAllComplete || 'none',
+        duplicatePolicy: draft.duplicatePolicy || 'ask',
+        scheduleEnabled: draft.scheduleEnabled,
+        scheduleStart: draft.scheduleStart || '09:00',
+        scheduleEnd: draft.scheduleEnd || '18:00',
+        scheduleLimitBps: Math.max(0, Math.floor((draft.scheduleLimitBps || 0))),
+        language: draft.language === 'en' ? 'en' : 'zh',
+        updateChannel: draft.updateChannel === 'prerelease' ? 'prerelease' : 'stable',
+        updateAutoCheck: draft.updateAutoCheck !== false,
+        updateAutoDownload: Boolean(draft.updateAutoDownload),
+        mediaSubtitles: Boolean(draft.mediaSubtitles),
+        mediaThumbnail: Boolean(draft.mediaThumbnail),
+        mediaAudioFormat: draft.mediaAudioFormat || '',
+        proxyBypassDomains: (draft.proxyBypassDomains || '').trim(),
+        apiReadOnly: Boolean(draft.apiReadOnly),
+        hotkeyShowWindow: (draft.hotkeyShowWindow || '').trim(),
+        hotkeyPauseAll: (draft.hotkeyPauseAll || '').trim(),
+        reduceTransparency: Boolean(draft.reduceTransparency),
       };
       await onSave(partial);
       setMessage('已保存');
@@ -153,41 +237,75 @@ export function SettingsDialog({
   };
 
   return (
-    <div className="overlay" role="presentation" onClick={onClose}>
-      <div
-        className="dialog glass-thick"
-        role="dialog"
-        aria-modal="true"
-        aria-label="设置"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <header className="head">
-          <div>
-            <h2 className="title">设置</h2>
-            <div className="sub">当前页：{PANELS.find((p) => p.id === panel)?.desc}</div>
-          </div>
-          <button type="button" className="btn-ghost" onClick={onClose} aria-label="关闭">
-            ×
-          </button>
-        </header>
-
-        <div className="layout">
-          <nav className="nav" aria-label="设置分组">
-            {PANELS.map((item) => (
+    <DialogShell
+      title={t('设置')}
+      subtitle={`${t('当前页')}：${PANELS.find((p) => p.id === panel)?.desc || ''}`}
+      icon={<Icon name="settings" size={18} />}
+      width={880}
+      maxHeight="min(90vh, 820px)"
+      onClose={onClose}
+      busy={saving}
+      className="settings-dialog"
+      footer={
+        <>
+          {message && <span className="settings-msg">{message}</span>}
+          {onOpenLogs && (
+            <AppButton variant="glass" size="md" icon={<Icon name="folderOpen" size={14} />} onClick={onOpenLogs}>
+              {t('日志')}
+            </AppButton>
+          )}
+          <AppButton variant="glass" size="md" onClick={onClose} disabled={saving}>
+            {t('取消')}
+          </AppButton>
+          <AppButton
+            variant="primary"
+            size="md"
+            icon={<Icon name="check" size={15} />}
+            loading={saving}
+            disabled={saving}
+            onClick={() => void handleSubmit()}
+          >
+            {saving ? t('保存中…') : t('保存')}
+          </AppButton>
+        </>
+      }
+    >
+      <div className="settings-layout">
+        <nav className="settings-nav" aria-label="设置分组">
+          {PANELS.map((item) => {
+            const active = panel === item.id;
+            return (
               <button
                 key={item.id}
                 type="button"
-                className={`nav-item${panel === item.id ? ' is-active' : ''}`}
+                className={`settings-nav-item${active ? ' is-active' : ''}`}
+                aria-current={active ? 'page' : undefined}
                 onClick={() => setPanel(item.id)}
               >
-                <span className="nav-label">{item.label}</span>
-                <span className="nav-desc">{item.desc}</span>
+                {active && (
+                  <motion.span
+                    layoutId="settings-active-pill"
+                    className="settings-nav-pill"
+                    transition={SPRING_SNAPPY}
+                  />
+                )}
+                <span className="settings-nav-inner">
+                  <Icon
+                    name={item.id === 'general' ? 'settings' : item.id === 'advanced' ? 'layers' : 'cube'}
+                    size={15}
+                  />
+                  <span className="settings-nav-text">
+                    <span className="settings-nav-label">{item.label}</span>
+                    <span className="settings-nav-desc">{item.desc}</span>
+                  </span>
+                </span>
               </button>
-            ))}
-          </nav>
+            );
+          })}
+        </nav>
 
-          <div className="panel">
-            {panel === 'general' && (
+        <div className="settings-panel settings-scroll">
+          {panel === 'general' && (
               <>
                 <section className="group">
                   <div className="group-title">下载目录与行为</div>
@@ -227,23 +345,167 @@ export function SettingsDialog({
                     />
                     <span>完成后打开所在文件夹</span>
                   </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={draft.archiveOnComplete}
+                      onChange={(event) => update('archiveOnComplete', event.target.checked)}
+                    />
+                    <span>
+                      完成后移动到归档目录
+                      <em>（仅移动单个成品文件，同名文件自动追加序号）</em>
+                    </span>
+                  </label>
+                  {draft.archiveOnComplete && (
+                    <div className="dir-row">
+                      <input
+                        className="input mono"
+                        value={draft.archiveDir}
+                        onChange={(event) => update('archiveDir', event.target.value)}
+                        placeholder="例如 D:\\Downloads\\Archive"
+                        spellCheck={false}
+                      />
+                      {onChooseDirectory && (
+                        <AppButton
+                          variant="glass"
+                          size="md"
+                          icon={<Icon name="folderOpen" size={14} />}
+                          onClick={() => {
+                            void onChooseDirectory().then((dir) => {
+                              if (dir) update('archiveDir', dir);
+                            });
+                          }}
+                        >
+                          浏览…
+                        </AppButton>
+                      )}
+                    </div>
+                  )}
+                  <label className="field">
+                    <span>全部任务结束后的动作</span>
+                    <select
+                      className="input"
+                      value={draft.afterAllComplete || 'none'}
+                      onChange={(event) =>
+                        update(
+                          'afterAllComplete',
+                          event.target.value as AfterAllCompleteAction,
+                        )
+                      }
+                    >
+                      {(Object.keys(AFTER_ALL_COMPLETE_LABELS) as AfterAllCompleteAction[]).map(
+                        (key) => (
+                          <option key={key} value={key}>
+                            {AFTER_ALL_COMPLETE_LABELS[key]}
+                          </option>
+                        ),
+                      )}
+                    </select>
+                  </label>
+                  <div className="hint">
+                    当队列里没有下载中、等待中、暂停或失败的任务，且至少有 1 个任务完成时触发一次。
+                    选择关机后有 60 秒倒计时，可在命令行执行 shutdown /a 取消。
+                  </div>
                 </section>
 
                 <section className="group">
-                  <div className="group-title">外观</div>
-                  <div className="segmented" role="tablist" aria-label="主题">
-                    {THEME_OPTIONS.map((option) => (
-                      <button
-                        key={option.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={draft.theme === option.id}
-                        className={`seg-item${draft.theme === option.id ? ' is-active' : ''}`}
-                        onClick={() => update('theme', option.id)}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
+                  <div className="group-title">{t('重复链接与定时')}</div>
+                  <label className="field">
+                    <span>{t('重复链接处理')}</span>
+                    <select
+                      className="input"
+                      value={draft.duplicatePolicy || 'ask'}
+                      onChange={(event) => update('duplicatePolicy', event.target.value as DuplicatePolicy)}
+                    >
+                      {(Object.keys(DUPLICATE_POLICY_LABELS) as DuplicatePolicy[]).map((key) => (
+                        <option key={key} value={key}>
+                          {t(DUPLICATE_POLICY_LABELS[key])}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="hint">
+                    {t('“每次询问”仅对单条链接弹出选择；批量添加时遇到重复链接会跳过。')}
+                  </div>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={draft.scheduleEnabled}
+                      onChange={(event) => update('scheduleEnabled', event.target.checked)}
+                    />
+                    <span>
+                      {t('分时段限速')}
+                      <em>{t('（在设定时间段内使用下面的限速，跨午夜自动识别）')}</em>
+                    </span>
+                  </label>
+                  {draft.scheduleEnabled && (
+                    <>
+                      <div className="dir-row">
+                        <label className="field" style={{ flex: 1 }}>
+                          <span>{t('开始时间')}</span>
+                          <input
+                            className="input mono"
+                            type="time"
+                            value={draft.scheduleStart || '09:00'}
+                            onChange={(event) => update('scheduleStart', event.target.value)}
+                          />
+                        </label>
+                        <label className="field" style={{ flex: 1 }}>
+                          <span>{t('结束时间')}</span>
+                          <input
+                            className="input mono"
+                            type="time"
+                            value={draft.scheduleEnd || '18:00'}
+                            onChange={(event) => update('scheduleEnd', event.target.value)}
+                          />
+                        </label>
+                      </div>
+                      <label className="field">
+                        <span>{t('时间段内限速 (KB/s，0 = 不启用)')}</span>
+                        <input
+                          className="input mono"
+                          type="number"
+                          min={0}
+                          value={Math.round((draft.scheduleLimitBps || 0) / 1024)}
+                          onChange={(event) =>
+                            update('scheduleLimitBps', Math.max(0, Number(event.target.value) || 0) * 1024)
+                          }
+                        />
+                      </label>
+                      <div className="hint">
+                        {t('当前适用上限')}：{formatBytes(draft.scheduleLimitBps || 0)}/s
+                      </div>
+                    </>
+                  )}
+                </section>
+
+                <section className="group">
+                  <div className="group-title">{t('外观')}</div>
+                  <label className="field">
+                    <span>{t('界面语言')}</span>
+                    <select
+                      className="input"
+                      value={draft.language || 'zh'}
+                      onChange={(event) => update('language', event.target.value as AppLanguage)}
+                    >
+                      {(Object.keys(APP_LANGUAGE_LABELS) as AppLanguage[]).map((key) => (
+                        <option key={key} value={key}>
+                          {APP_LANGUAGE_LABELS[key]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="hint">{t('切换语言后点击保存，界面、菜单和托盘会立即更新。')}</div>
+                  <div className="field">
+                    <span>{t('主题')}</span>
+                    <SegmentedControl
+                      className="settings-segmented"
+                      size="md"
+                      items={THEME_OPTIONS.map((option) => ({ value: option.id, label: option.label }))}
+                      value={draft.theme}
+                      onValueChange={(value) => update('theme', value as ThemePreference)}
+                      aria-label={t('主题')}
+                    />
                   </div>
                   <div className="group-title" style={{ marginTop: 12 }}>
                     强调色
@@ -263,12 +525,60 @@ export function SettingsDialog({
                       </button>
                     ))}
                   </div>
+                  <label className="check glass-switch-row">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.reduceTransparency)}
+                      onChange={(event) => update('reduceTransparency', event.target.checked)}
+                    />
+                    <span>
+                      {t('减少透明效果（关闭背景模糊与玻璃折射）')}
+                      <em>{t('（低配显卡、远程桌面或觉得界面不够清晰时开启；保存后立即生效）')}</em>
+                    </span>
+                  </label>
+                </section>
+
+                <section className="group">
+                  <div className="group-title">{t('更新与发布通道')}</div>
+                  <label className="field">
+                    <span>{t('更新通道')}</span>
+                    <select
+                      className="input"
+                      value={draft.updateChannel || 'stable'}
+                      onChange={(event) => update('updateChannel', event.target.value as UpdateChannel)}
+                    >
+                      {(Object.keys(UPDATE_CHANNEL_LABELS) as UpdateChannel[]).map((key) => (
+                        <option key={key} value={key}>
+                          {UPDATE_CHANNEL_LABELS[key]}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={draft.updateAutoCheck !== false}
+                      onChange={(event) => update('updateAutoCheck', event.target.checked)}
+                    />
+                    <span>{t('后台每 6 小时检查一次更新')}</span>
+                  </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.updateAutoDownload)}
+                      onChange={(event) => update('updateAutoDownload', event.target.checked)}
+                    />
+                    <span>{t('发现新版本后自动下载安装包（不自动安装）')}</span>
+                  </label>
                 </section>
               </>
             )}
 
             {panel === 'advanced' && (
               <>
+                <ToolsManager
+                  onInstalled={(kind, installedPath) => update(TOOL_SETTINGS_KEYS[kind], installedPath)}
+                />
                 <section className="group">
                   <div className="group-title">下载模式</div>
                   <div className="hint">
@@ -279,8 +589,8 @@ export function SettingsDialog({
                       const preset = DOWNLOAD_MODE_PRESETS[id];
                       const active = (draft.downloadMode || 'adaptive') === id;
                       const connText = preset.useSettingsConnections
-                        ? `连接 ${draft.maxConnections || 8} · 并发 ${draft.maxConcurrentTasks || 3}`
-                        : `连接 ${preset.maxConnections} · 并发 ${preset.maxConcurrentTasks}`;
+                        ? `${t('连接')} ${draft.maxConnections || 8} · ${t('并发')} ${draft.maxConcurrentTasks || 3}`
+                        : `${t('连接')} ${preset.maxConnections} · ${t('并发')} ${preset.maxConcurrentTasks}`;
                       return (
                         <button
                           key={id}
@@ -455,6 +765,48 @@ export function SettingsDialog({
                       />
                     </label>
                   </div>
+                  <label className="field">
+                    <span>{t('不走代理的域名（每行或逗号分隔，如 baidu.com）')}</span>
+                    <textarea
+                      className="input mono"
+                      style={{ height: 64, padding: 8, resize: 'vertical' }}
+                      value={draft.proxyBypassDomains || ''}
+                      onChange={(e) => update('proxyBypassDomains', e.target.value)}
+                      placeholder={'localhost\n*.internal.example'}
+                      spellCheck={false}
+                    />
+                  </label>
+                  <div className="dir-row">
+                    {onTestProxy && (
+                      <AppButton
+                        variant="glass"
+                        size="md"
+                        icon={<Icon name="refresh" size={14} />}
+                        loading={proxyTestBusy}
+                        disabled={proxyTestBusy}
+                        onClick={() => {
+                          setProxyTestBusy(true);
+                          setProxyTestResult(null);
+                          const target = proxyDisplay.trim();
+                          void onTestProxy(target)
+                            .then((res) => {
+                              setProxyTestResult(
+                                res.ok
+                                  ? `${t('代理可用')} · ${res.latencyMs ?? '—'} ms · IP ${res.ip || '—'}`
+                                  : `${t('代理测试失败')}：${res.error || 'unknown'}`,
+                              );
+                            })
+                            .catch((err: unknown) =>
+                              setProxyTestResult(`${t('代理测试失败')}：${err instanceof Error ? err.message : String(err)}`),
+                            )
+                            .finally(() => setProxyTestBusy(false));
+                        }}
+                      >
+                        {proxyTestBusy ? t('测试中…') : t('测试代理')}
+                      </AppButton>
+                    )}
+                    {proxyTestResult && <span className="field-hint">{proxyTestResult}</span>}
+                  </div>
                 </section>
 
                 <section className="group">
@@ -472,6 +824,23 @@ export function SettingsDialog({
                         {(Object.keys(MEDIA_QUALITY_LABELS) as MediaQuality[]).map((key) => (
                           <option key={key} value={key}>
                             {MEDIA_QUALITY_LABELS[key]}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span>{t('默认音频提取格式')}</span>
+                      <select
+                        className="input"
+                        value={draft.mediaAudioFormat || ''}
+                        onChange={(event) =>
+                          update('mediaAudioFormat', event.target.value as MediaAudioFormat)
+                        }
+                      >
+                        <option value="">{t('不提取')}</option>
+                        {(Object.keys(MEDIA_AUDIO_FORMAT_LABELS) as Array<Exclude<MediaAudioFormat, ''>>).map((key) => (
+                          <option key={key} value={key}>
+                            {MEDIA_AUDIO_FORMAT_LABELS[key]}
                           </option>
                         ))}
                       </select>
@@ -635,7 +1004,7 @@ export function SettingsDialog({
                   <div className="group-title">浏览器扩展与托管</div>
                   <div className={`hint${extensionConnected ? ' ok' : ''}`}>
                     {extensionConnected
-                      ? `扩展目录已就绪${extensionHint ? `：${extensionHint}` : ''}`
+                      ? `${t('扩展目录已就绪')}${extensionHint ? `: ${extensionHint}` : ''}`
                       : '未检测到扩展目录；托管需在 Chrome 加载扩展后才生效。'}
                   </div>
                   <label className="check">
@@ -696,6 +1065,31 @@ export function SettingsDialog({
                     />
                     <span>开机自启并隐藏到托盘</span>
                   </label>
+                  <div className="grid-2">
+                    <label className="field">
+                      <span>{t('全局快捷键：显示/隐藏窗口')}</span>
+                      <input
+                        className="input mono"
+                        value={draft.hotkeyShowWindow || ''}
+                        onChange={(event) => update('hotkeyShowWindow', event.target.value)}
+                        placeholder="Ctrl+Alt+D"
+                        spellCheck={false}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>{t('全局快捷键：暂停/恢复全部')}</span>
+                      <input
+                        className="input mono"
+                        value={draft.hotkeyPauseAll || ''}
+                        onChange={(event) => update('hotkeyPauseAll', event.target.value)}
+                        placeholder="Ctrl+Alt+P"
+                        spellCheck={false}
+                      />
+                    </label>
+                  </div>
+                  <div className="field-hint">
+                    {t('留空表示不注册；格式如 Ctrl+Shift+Space，保存后立即生效。')}
+                  </div>
                 </section>
 
                 <section className="group">
@@ -708,6 +1102,57 @@ export function SettingsDialog({
                     />
                     <span>非 health 接口要求 Token</span>
                   </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.apiReadOnly)}
+                      onChange={(event) => update('apiReadOnly', event.target.checked)}
+                    />
+                    <span>{t('只读模式（拒绝 POST/PUT/DELETE 等所有写操作）')}</span>
+                  </label>
+                  <div className="dir-row" style={{ flexWrap: 'wrap' }}>
+                    {onResetApiToken && (
+                      <AppButton
+                        variant="glass"
+                        size="md"
+                        icon={<Icon name="refresh" size={14} />}
+                        onClick={() => {
+                          if (!window.confirm(t('重置后旧 Token 立即失效，需要更新扩展与外部脚本。继续？'))) return;
+                          void onResetApiToken()
+                            .then((token) => {
+                              setApiTokenValue(token);
+                              setMessage(t('API Token 已重置'));
+                            })
+                            .catch((err: unknown) =>
+                              setMessage(err instanceof Error ? err.message : String(err)),
+                            );
+                        }}
+                      >
+                        {t('重置 API Token')}
+                      </AppButton>
+                    )}
+                    {apiTokenValue && (
+                      <span className="field-hint mono" style={{ wordBreak: 'break-all' }}>
+                        {t('新 Token')}：{apiTokenValue}
+                      </span>
+                    )}
+                  </div>
+                  <div className="field">
+                    <span>{t('最近访问审计（最多 50 条）')}</span>
+                    {auditEntries === null ? (
+                      <span className="field-hint">{t('加载中…')}</span>
+                    ) : auditEntries.length === 0 ? (
+                      <span className="field-hint">{t('暂无记录')}</span>
+                    ) : (
+                      <div className="audit-list mono">
+                        {auditEntries.slice(0, 50).map((entry, index) => (
+                          <div key={`${entry.ts}-${index}`}>
+                            {new Date(entry.ts).toLocaleString()} · {entry.method} {entry.path} · {entry.status}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                   <label className="field">
                     <span>API 端口（重启生效）</span>
                     <input
@@ -720,231 +1165,240 @@ export function SettingsDialog({
                     />
                   </label>
                 </section>
+
+                <section className="group">
+                  <div className="group-title">{t('配置与诊断')}</div>
+                  <div className="hint">
+                    {t('导出的配置文件不包含代理密码与 Token；诊断包会脱敏设置并附带最近日志与工具版本。')}
+                  </div>
+                  <div className="settings-action-grid">
+                    {onExportSettings && (
+                      <AppButton
+                        variant="glass"
+                        size="sm"
+                        icon={<Icon name="download" size={13} />}
+                        onClick={() => {
+                          void onExportSettings().then((p) => setMessage(p ? `${t('已导出')}：${p}` : t('已取消')));
+                        }}
+                      >
+                        {t('导出配置')}
+                      </AppButton>
+                    )}
+                    {onImportSettings && (
+                      <AppButton
+                        variant="glass"
+                        size="sm"
+                        icon={<Icon name="folderOpen" size={13} />}
+                        onClick={() => {
+                          void onImportSettings()
+                            .then((next) => {
+                              if (!next) return;
+                              setDraft((prev) => ({ ...prev, ...next }));
+                              onSettingsReplaced?.(next);
+                              setMessage(t('已导入并生效'));
+                            })
+                            .catch((err: unknown) =>
+                              setMessage(err instanceof Error ? err.message : String(err)),
+                            );
+                        }}
+                      >
+                        {t('导入配置')}
+                      </AppButton>
+                    )}
+                    {onResetSettings && (
+                      <AppButton
+                        variant="glass"
+                        size="sm"
+                        icon={<Icon name="refresh" size={13} />}
+                        onClick={() => {
+                          if (!window.confirm(t('确定恢复默认设置吗？下载目录会保留。'))) return;
+                          void onResetSettings().then((next) => {
+                            if (!next) return;
+                            setDraft((prev) => ({ ...prev, ...next }));
+                            onSettingsReplaced?.(next);
+                            setMessage(t('已恢复默认设置'));
+                          });
+                        }}
+                      >
+                        {t('恢复默认')}
+                      </AppButton>
+                    )}
+                    {onExportTasks && (
+                      <AppButton
+                        variant="glass"
+                        size="sm"
+                        icon={<Icon name="download" size={13} />}
+                        onClick={() => {
+                          void onExportTasks()
+                            .then((p) => setMessage(p ? `${t('任务记录已导出')}：${p}` : t('已取消')))
+                            .catch((err: unknown) =>
+                              setMessage(err instanceof Error ? err.message : String(err)),
+                            );
+                        }}
+                      >
+                        {t('导出任务记录')}
+                      </AppButton>
+                    )}
+                    {onImportTasks && (
+                      <AppButton
+                        variant="glass"
+                        size="sm"
+                        icon={<Icon name="folderOpen" size={13} />}
+                        onClick={() => {
+                          void onImportTasks()
+                            .then((res) => {
+                              if (!res) return;
+                              onSettingsReplaced?.(settings);
+                              setMessage(
+                                `${t('已导入')} ${res.imported} / ${res.total}${res.skipped ? ` · ${t('跳过')} ${res.skipped}` : ''}${res.remapped ? ` · ${t('目录重映射')} ${res.remapped}` : ''}`,
+                              );
+                            })
+                            .catch((err: unknown) =>
+                              setMessage(err instanceof Error ? err.message : String(err)),
+                            );
+                        }}
+                      >
+                        {t('导入任务记录')}
+                      </AppButton>
+                    )}
+                    {onExportDiagnostics && (
+                      <AppButton
+                        variant="glass"
+                        size="sm"
+                        icon={<Icon name="download" size={13} />}
+                        onClick={() => {
+                          void onExportDiagnostics()
+                            .then((p) => setMessage(p ? `${t('诊断包已保存')}：${p}` : t('已取消')))
+                            .catch((err: unknown) =>
+                              setMessage(err instanceof Error ? err.message : String(err)),
+                            );
+                        }}
+                      >
+                        {t('导出诊断包')}
+                      </AppButton>
+                    )}
+                  </div>
+                </section>
               </>
             )}
           </div>
         </div>
-
-        <footer className="foot">
-          {message && <span className="msg">{message}</span>}
-          {onOpenLogs && (
-            <button type="button" className="btn-secondary" onClick={onOpenLogs}>
-              日志
-            </button>
-          )}
-          <button type="button" className="btn-secondary" onClick={onClose}>
-            取消
-          </button>
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={saving}
-            onClick={() => void handleSubmit()}
-          >
-            {saving ? '保存中…' : '保存'}
-          </button>
-        </footer>
-      </div>
-      <style>{styles}</style>
-    </div>
+    </DialogShell>
   );
 }
 
-const styles = `
-.overlay {
-  position: fixed; inset: 0; background: rgba(0,0,0,0.28);
-  display: grid; place-items: center; z-index: 60;
+function ToolsManager({ onInstalled }: { onInstalled: (kind: ToolKind, path: string) => void }) {
+  const [tools, setTools] = useState<ToolInfo[] | null>(null);
+  const [busy, setBusy] = useState<ToolKind | null>(null);
+  const [progress, setProgress] = useState<ToolProgress | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = async () => {
+    const bridge = window.localdm;
+    if (!bridge) return;
+    try {
+      setTools(await bridge.checkTools());
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  useEffect(() => {
+    void refresh();
+    const bridge = window.localdm;
+    if (!bridge) return undefined;
+    return bridge.onToolsProgress((next) => setProgress(next));
+  }, []);
+
+  const install = async (kind: ToolKind) => {
+    const bridge = window.localdm;
+    if (!bridge || busy) return;
+    setBusy(kind);
+    setError(null);
+    setProgress({ kind, phase: 'download', percent: 0, message: '准备下载…' });
+    try {
+      const list = await bridge.installTool(kind);
+      setTools(list);
+      const info = list.find((item) => item.kind === kind);
+      if (info?.exists) onInstalled(kind, info.path);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+      setProgress(null);
+    }
+  };
+
+  const sourceLabel = (tool: ToolInfo): string => {
+    if (!tool.exists) return '未找到';
+    if (tool.error) return tool.error;
+    if (tool.source === 'bundled') return '内置';
+    if (tool.source === 'managed') return '已下载到用户目录';
+    return '自定义路径';
+  };
+
+  return (
+    <section className="group">
+      <div className="group-title">外部工具（一键检测 / 下载 / 更新）</div>
+      <div className="hint">
+        yt-dlp 用于平台视频，ffmpeg 用于合并音视频，aria2c 用于 BT 和磁力链接。下载安装到用户数据目录
+        的 bin 文件夹，安装后会自动写入路径并立即生效。下载走应用当前代理设置。
+      </div>
+      {error && <div className="tool-error">{error}</div>}
+      {!tools && !error && <div className="hint">正在检测已安装的工具…</div>}
+      {tools?.map((tool) => {
+        const active = busy === tool.kind;
+        const activeProgress = active && progress && progress.kind === tool.kind ? progress : null;
+        return (
+          <div className="tool-row" key={tool.kind}>
+            <div className="tool-main">
+              <div className="tool-name">
+                {tool.label}
+                <span className="tool-status" data-ok={tool.exists && tool.version ? 'true' : 'false'}>
+                  {tool.exists
+                    ? tool.version
+                      ? `${sourceLabel(tool)} · ${tool.version}`
+                      : sourceLabel(tool)
+                    : '未找到'}
+                </span>
+              </div>
+              <div className="tool-path mono" title={tool.path}>
+                {tool.path}
+              </div>
+              {activeProgress && (
+                <div className="tool-progress">
+                  <div className="progress-track tool-progress-track">
+                    <div
+                      className="progress-fill"
+                      data-active={activeProgress.phase === 'download' ? 'true' : 'false'}
+                      style={
+                        {
+                          '--progress': Math.max(0, Math.min(1, (activeProgress.percent ?? 0) / 100)),
+                        } as CSSProperties
+                      }
+                    />
+                  </div>
+                  <span className="tool-progress-text">
+                    {activeProgress.phase === 'download'
+                      ? `${t('下载中')} ${activeProgress.percent ?? 0}%`
+                      : activeProgress.message || '处理中…'}
+                  </span>
+                </div>
+              )}
+            </div>
+            <AppButton
+              variant={tool.exists ? 'glass' : 'primary'}
+              size="sm"
+              icon={<Icon name={tool.exists ? 'refresh' : 'download'} size={13} />}
+              loading={active}
+              disabled={busy !== null}
+              onClick={() => void install(tool.kind)}
+            >
+              {active ? '处理中…' : tool.exists ? '更新 / 重装' : '下载安装'}
+            </AppButton>
+          </div>
+        );
+      })}
+    </section>
+  );
 }
-.dialog {
-  width: min(760px, calc(100vw - 40px));
-  max-height: min(88vh, 780px);
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--radius-xl);
-  padding: 0;
-  overflow: hidden;
-}
-.head {
-  display: flex; justify-content: space-between; align-items: flex-start;
-  padding: var(--space-5) var(--space-5) var(--space-3);
-}
-.title { margin: 0; font-size: var(--text-17); font-weight: 600; }
-.sub { margin-top: 4px; font-size: var(--text-12); color: var(--label-secondary); }
-.layout {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: 148px 1fr;
-  gap: 0;
-  border-top: 1px solid var(--separator);
-}
-.nav {
-  border-right: 1px solid var(--separator);
-  padding: 10px 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  background: color-mix(in srgb, var(--fill) 50%, transparent);
-}
-.nav-item {
-  text-align: left;
-  border-radius: var(--radius-md);
-  padding: 10px 10px;
-  border: 1px solid transparent;
-  color: var(--label);
-}
-.nav-item.is-active {
-  background: var(--bg-elevated);
-  border-color: var(--separator);
-  box-shadow: var(--focus-ring);
-}
-.nav-label { display: block; font-size: var(--text-13); font-weight: 600; }
-.nav-desc { display: block; margin-top: 2px; font-size: var(--text-11); color: var(--label-secondary); }
-.panel {
-  min-height: 0;
-  overflow: auto;
-  padding: 12px var(--space-5) var(--space-4);
-}
-.group {
-  margin-bottom: 16px;
-  padding: 12px 14px;
-  border: 1px solid var(--separator);
-  border-radius: var(--radius-lg);
-  background: var(--bg-elevated);
-}
-.group-title {
-  font-size: var(--text-12);
-  font-weight: 600;
-  color: var(--label-secondary);
-  margin-bottom: 10px;
-}
-.field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
-.field > span { font-size: var(--text-12); color: var(--label-secondary); }
-.field-hint {
-  font-size: var(--text-11);
-  color: var(--label-secondary);
-  line-height: 1.4;
-  opacity: 0.9;
-}
-.input {
-  height: 36px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--separator);
-  background: var(--bg);
-  color: var(--label);
-  padding: 0 10px;
-}
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
-.mode-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 8px;
-  margin-bottom: 4px;
-}
-.mode-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  text-align: left;
-  padding: 12px 12px 10px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--separator);
-  background: var(--bg);
-  color: var(--label);
-  min-height: 96px;
-}
-.mode-card.is-active {
-  border-color: var(--tint);
-  box-shadow: 0 0 0 2px var(--tint-soft, color-mix(in srgb, var(--tint) 25%, transparent));
-  background: color-mix(in srgb, var(--tint) 8%, var(--bg));
-}
-.mode-label { font-size: var(--text-13); font-weight: 600; }
-.mode-hint {
-  font-size: var(--text-11);
-  color: var(--label-secondary);
-  line-height: 1.35;
-  flex: 1;
-}
-.mode-meta { font-size: var(--text-11); color: var(--label-secondary); }
-.segmented {
-  display: grid; grid-template-columns: repeat(3, 1fr);
-  gap: 4px; padding: 3px;
-  background: var(--fill); border-radius: var(--radius-full);
-}
-.seg-item {
-  height: 34px; border-radius: var(--radius-full);
-  font-size: var(--text-13); color: var(--label-secondary);
-}
-.seg-item.is-active {
-  background: var(--bg-elevated); color: var(--label); font-weight: 500;
-  box-shadow: 0 1px 3px rgba(0,0,0,0.08);
-}
-.check {
-  display: flex; align-items: flex-start; gap: 8px;
-  margin-bottom: 8px; font-size: var(--text-13);
-  line-height: 1.4;
-}
-.check em {
-  font-style: normal;
-  color: var(--label-secondary);
-  font-size: var(--text-12);
-  margin-left: 4px;
-}
-.hint {
-  font-size: var(--text-12);
-  color: var(--label-secondary);
-  line-height: 1.45;
-  margin-bottom: 10px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--fill);
-}
-.hint.ok {
-  color: var(--success);
-  background: color-mix(in srgb, var(--success) 10%, transparent);
-}
-.foot {
-  display: flex; justify-content: flex-end; align-items: center;
-  gap: 8px; padding: var(--space-3) var(--space-5) var(--space-4);
-  border-top: 1px solid var(--separator);
-  background: var(--bg-elevated);
-}
-.msg { margin-right: auto; font-size: var(--text-12); color: var(--label-secondary); }
-.accent-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
-}
-.accent-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 0 8px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--separator);
-  background: var(--bg);
-  color: var(--label);
-  font-size: var(--text-12);
-}
-.accent-item.is-active {
-  border-color: var(--tint);
-  box-shadow: 0 0 0 2px var(--tint-soft);
-}
-.accent-dot {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #007aff;
-  box-shadow: inset 0 0 0 1px rgba(0,0,0,0.08);
-}
-.accent-dot[data-accent-swatch='blue'] { background: #007aff; }
-.accent-dot[data-accent-swatch='purple'] { background: #af52de; }
-.accent-dot[data-accent-swatch='pink'] { background: #ff2d55; }
-.accent-dot[data-accent-swatch='orange'] { background: #ff9500; }
-.accent-dot[data-accent-swatch='green'] { background: #34c759; }
-.accent-dot[data-accent-swatch='teal'] { background: #32ade6; }
-.accent-dot[data-accent-swatch='indigo'] { background: #5856d6; }
-.accent-dot[data-accent-swatch='graphite'] { background: #636366; }
-`;

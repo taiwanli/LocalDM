@@ -111,7 +111,8 @@ export function buildAria2DaemonArgs(options: {
     `--rpc-listen-port=${options.port}`,
     `--rpc-secret=${options.secret}`,
     '--rpc-listen-all=false',
-    '--rpc-allow-origin-all=true',
+    // Node's fetch sends no Origin header, so browsers never need CORS on the RPC port.
+    '--rpc-allow-origin-all=false',
     '--continue=true',
     '--seed-time=0',
     '--file-allocation=none',
@@ -138,9 +139,8 @@ export function buildAria2DaemonArgs(options: {
     '--bt-load-saved-metadata=true',
     '--max-concurrent-downloads=5',
   ];
-  for (const tr of trackers) {
-    args.push(`--bt-tracker=${tr}`);
-  }
+  // aria2 keeps only the last occurrence of a scalar option — trackers must be one comma list.
+  if (trackers.length) args.push(`--bt-tracker=${trackers.join(',')}`);
   const proxy = (options.proxy || '').trim();
   if (proxy) args.push(`--all-proxy=${proxy}`);
   void options.aria2cPath;
@@ -161,7 +161,8 @@ export function buildBtRpcTaskOptions(options: TorrentDownloadOptions): Record<s
     'bt-tracker': trackers.join(','),
   };
   if (options.limitRateBps && options.limitRateBps > 0) {
-    opts['max-overall-download-limit'] = String(Math.floor(options.limitRateBps));
+    // Per-task cap: max-overall-download-limit would throttle every other BT task too.
+    opts['max-download-limit'] = String(Math.floor(options.limitRateBps));
   }
   const proxy = (options.proxy || '').trim();
   if (proxy) opts['all-proxy'] = proxy;
@@ -205,9 +206,8 @@ export function buildAria2Args(options: TorrentDownloadOptions): string[] {
       '--bt-save-metadata=true',
       '--bt-load-saved-metadata=true',
     );
-    for (const tr of trackers) {
-      args.push(`--bt-tracker=${tr}`);
-    }
+    // aria2 keeps only the last occurrence of a scalar option — trackers must be one comma list.
+    if (trackers.length) args.push(`--bt-tracker=${trackers.join(',')}`);
   }
   args.push(options.source);
   return args;
@@ -368,6 +368,16 @@ export class Aria2RpcDaemon {
   }): Promise<void> {
     const dhtBase = path.join(options.userDataDir, 'aria2');
     await fsp.mkdir(dhtBase, { recursive: true });
+    // Kill a wedged previous daemon before rebinding the fixed RPC port.
+    if (this.child) {
+      const stale = this.child;
+      this.child = null;
+      try {
+        stale.kill();
+      } catch {
+        /* ignore */
+      }
+    }
     this.secret = randomUUID().replace(/-/g, '');
     this.port = ARIA2_RPC_PORT;
     const args = buildAria2DaemonArgs({
@@ -384,26 +394,42 @@ export class Aria2RpcDaemon {
       env: { ...process.env },
     });
     this.child = child;
+    // Drain stdout so the daemon can never block on a full pipe buffer.
+    child.stdout.resume();
     let stderr = '';
+    let spawnError: Error | null = null;
     child.stderr.on('data', (c: Buffer) => {
       stderr = (stderr + c.toString()).slice(-64 * 1024);
+    });
+    // Without an 'error' listener a missing aria2c binary crashes the whole main process.
+    child.on('error', (error) => {
+      spawnError = error;
+      if (this.child === child) this.child = null;
     });
     child.on('exit', () => {
       if (this.child === child) this.child = null;
     });
+    const readSpawnError = (): Error | null => spawnError;
     // Wait until RPC responds
     const deadline = Date.now() + 8000;
     for (;;) {
       if (!this.child) {
-        throw new Error(
-          `[Aria2Rpc] daemon exited: ${(stderr || 'no stderr').slice(-240)}`,
-        );
+        const err = readSpawnError();
+        const detail = err ? err.message : (stderr || 'no stderr').slice(-240);
+        throw new Error(`[Aria2Rpc] daemon exited: ${detail}`);
       }
       try {
         await aria2RpcCall(this.port, this.secret, 'aria2.getVersion');
         return;
       } catch {
         if (Date.now() > deadline) {
+          // Do not leave a half-started daemon holding the RPC port.
+          try {
+            child.kill();
+          } catch {
+            /* ignore */
+          }
+          if (this.child === child) this.child = null;
           throw new Error(
             `[Aria2Rpc] RPC not ready on ${this.port}: ${(stderr || '').slice(-200)}`,
           );
@@ -426,6 +452,7 @@ export class Aria2RpcDaemon {
     }
     this.child?.kill();
     this.child = null;
+    this.secret = '';
     this.gidByTask.clear();
     this.taskByGid.clear();
   }
@@ -506,11 +533,14 @@ export class TorrentEngine {
     if (gid) {
       void daemon.call('aria2.forceRemove', [gid]).catch(() => undefined);
       daemon.unmapTask(taskId);
-      this.active.delete(taskId);
+      // Keep `active` until the poll watcher sees the removal and reports 'paused';
+      // dropping it here lets TaskRunner clear its cancelling flag too early and the
+      // late status would resurrect the cancelled task as paused.
       return;
     }
     const proc = this.active.get(taskId);
     if (proc && proc !== 'rpc') proc.kill();
+    else if (proc === 'rpc') this.active.delete(taskId);
   }
 
   async resumeRpc(taskId: string): Promise<boolean> {
@@ -559,12 +589,13 @@ export class TorrentEngine {
     if (existingGid && this.active.has(taskId)) {
       try {
         const st = await daemon.call<Aria2TellStatus>('aria2.tellStatus', [existingGid]);
-        if (st.status === 'paused') {
-          await this.resumeRpc(taskId);
-        } else if (st.status === 'removed' || st.status === 'error' || st.status === 'complete') {
+        if (st.status === 'removed' || st.status === 'error' || st.status === 'complete') {
           daemon.unmapTask(taskId);
           this.active.delete(taskId);
         } else {
+          if (st.status === 'paused') {
+            await this.resumeRpc(taskId);
+          }
           callbacks.onStatus('downloading');
           await this.watchRpcGid(
             taskId,
@@ -654,6 +685,7 @@ export class TorrentEngine {
         }
         this.active.delete(taskId);
         this.pausedTasks.delete(taskId);
+        this.killIntent.delete(taskId);
         daemon.unmapTask(taskId);
         if (status === 'completed') {
           if (lastProgress) {
@@ -671,10 +703,16 @@ export class TorrentEngine {
         reject(new Error(error || 'bt failed'));
       };
 
+      let polling = false;
+      let consecutiveErrors = 0;
       const timer = setInterval(() => {
+        // Skip a tick if the previous RPC call is still in flight (slow/blocked daemon).
+        if (polling || done) return;
+        polling = true;
         void (async () => {
           try {
             const st = await daemon.call<Aria2TellStatus>('aria2.tellStatus', [gid]);
+            consecutiveErrors = 0;
             const doneBytes = Number(st.completedLength || 0);
             const totalBytes = Number(st.totalLength || 0);
             const speedBps = Number(st.downloadSpeed || 0);
@@ -708,6 +746,7 @@ export class TorrentEngine {
                 this.active.delete(taskId);
                 daemon.unmapTask(taskId);
                 this.pausedTasks.delete(taskId);
+                this.killIntent.delete(taskId);
                 done = true;
                 clearInterval(timer);
                 callbacks.onStatus('paused');
@@ -742,6 +781,7 @@ export class TorrentEngine {
               if (this.killIntent.has(taskId) || this.pausedTasks.has(taskId)) {
                 this.active.delete(taskId);
                 this.pausedTasks.delete(taskId);
+                this.killIntent.delete(taskId);
                 daemon.unmapTask(taskId);
                 done = true;
                 clearInterval(timer);
@@ -750,7 +790,15 @@ export class TorrentEngine {
               } else {
                 finish('failed', message);
               }
+            } else {
+              // Daemon unreachable / crashed: fail loudly instead of polling forever.
+              consecutiveErrors += 1;
+              if (consecutiveErrors >= 10) {
+                finish('failed', `[TorrentEngine] aria2 RPC 连续失败：${message}`);
+              }
             }
+          } finally {
+            polling = false;
           }
         })();
       }, 1000);
@@ -785,6 +833,9 @@ export class TorrentEngine {
     let sawBytes = false;
 
     await new Promise<void>((resolve, reject) => {
+      // A failed spawn emits 'error' and then 'close' (with a negative Windows exit code);
+      // report the failure exactly once.
+      let failed = false;
       child.stdout.on('data', (chunk: Buffer) => {
         const text = chunk.toString('utf8');
         stdoutTail = (stdoutTail + text).slice(-64 * 1024);
@@ -809,7 +860,10 @@ export class TorrentEngine {
         if (stderrTail.length > 256 * 1024) stderrTail = stderrTail.slice(-256 * 1024);
       });
       child.on('error', (error) => {
+        if (failed) return;
+        failed = true;
         this.active.delete(taskId);
+        this.killIntent.delete(taskId);
         const msg =
           (error as NodeJS.ErrnoException).code === 'ENOENT'
             ? `未找到 aria2c（${this.aria2cPath}）。请将 aria2c.exe 放到 resources/bin 或在设置中指定路径。`
@@ -818,6 +872,7 @@ export class TorrentEngine {
         reject(new Error(msg));
       });
       child.on('close', (code, signal) => {
+        if (failed) return;
         this.active.delete(taskId);
         const intentional = this.killIntent.has(taskId);
         this.killIntent.delete(taskId);

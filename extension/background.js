@@ -57,18 +57,31 @@ async function getSettings() {
   });
 }
 
+let takeoverEnabledCache = false;
+
 async function resolveTakeoverEnabled() {
   const settings = await getSettings();
-  if (settings.takeoverEnabled || settings.systemTakeover) return true;
-  try {
-    const port = Number(settings.apiPort) || DEFAULT_PORT;
-    const res = await fetch(`http://127.0.0.1:${port}/health`);
-    const body = await res.json();
-    return Boolean(body && body.systemTakeoverEnabled);
-  } catch {
-    return false;
+  let enabled = false;
+  if (settings.takeoverEnabled || settings.systemTakeover) {
+    enabled = true;
+  } else {
+    try {
+      const port = Number(settings.apiPort) || DEFAULT_PORT;
+      const res = await fetch(`http://127.0.0.1:${port}/health`);
+      const body = await res.json();
+      enabled = Boolean(body && body.systemTakeoverEnabled);
+    } catch {
+      enabled = false;
+    }
   }
+  takeoverEnabledCache = enabled;
+  return enabled;
 }
+
+void resolveTakeoverEnabled();
+chrome.storage.onChanged.addListener(() => {
+  void resolveTakeoverEnabled();
+});
 
 function authHeaders(token) {
   const value = (token || '').trim();
@@ -148,8 +161,14 @@ function isSniffableMedia(url, contentLength, minBytes) {
 }
 
 function encodeProtocolData(payload) {
-  const json = JSON.stringify(payload);
-  return btoa(String.fromCharCode(...new TextEncoder().encode(json)));
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  let binary = '';
+  // String.fromCharCode(...bytes) overflows the call stack on large payloads.
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
 }
 
 function notifyLocalDm(title, message) {
@@ -426,7 +445,7 @@ function markCaptured(url) {
 
 chrome.downloads.onCreated.addListener((item) => {
   void (async () => {
-    const enabled = await resolveTakeoverEnabled();
+    const enabled = takeoverEnabledCache || (await resolveTakeoverEnabled());
     if (!enabled) return;
     const url = item.finalUrl || item.url || '';
     if (!url || isInternalBrowserUrl(url) || /^(blob:|data:|file:)/i.test(url)) return;
@@ -468,8 +487,11 @@ chrome.downloads.onCreated.addListener((item) => {
   })();
 });
 
-chrome.downloads.onDeterminingFilename.addListener(async (item, suggest) => {
-  const enabled = await resolveTakeoverEnabled();
+// NOTE: this listener must call suggest() synchronously (an async listener's Promise is
+// not treated as "return true" by Chrome, so asynchronous suggest calls are dropped).
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  void resolveTakeoverEnabled().catch(() => undefined);
+  const enabled = takeoverEnabledCache;
   if (!enabled || !item.finalUrl || !item.filename) {
     suggest({});
     return;

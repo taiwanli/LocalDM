@@ -3,6 +3,9 @@ export function friendlyTaskError(raw: string | undefined | null): string {
   const s = String(raw || '').trim();
   if (!s) return '下载失败，可点「重试」或查看任务日志。';
 
+  if (/\[DiskSpace\]|磁盘空间不足/.test(s)) {
+    return s.replace(/^\[DiskSpace\]\s*/, '');
+  }
   if (/BT\/磁力未启用|enableBt/i.test(s)) {
     return 'BT/磁力未启用：请到设置打开「启用 BT/磁力下载」后重试。';
   }

@@ -34,3 +34,15 @@ export function watchSystemTheme(
   mq.addEventListener('change', onChange);
   return () => mq.removeEventListener('change', onChange);
 }
+
+/** Manual override for "减少透明效果". System-level reduce-transparency stays in CSS. */
+export function applyReduceTransparency(reduce: boolean): void {
+  const root = document.documentElement;
+  if (reduce) {
+    root.dataset.reduceTransparency = 'true';
+    root.dataset.glisseRefraction = 'off';
+  } else {
+    delete root.dataset.reduceTransparency;
+    delete root.dataset.glisseRefraction;
+  }
+}

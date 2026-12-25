@@ -1,0 +1,162 @@
+/* Liquid glass materials for LocalDM.
+   Glisse draws its own lens surfaces; these rules cover the frosted chrome,
+   shared panel fallbacks and the glass-specific fail-safes. */
+
+.glass-chrome {
+  background:
+    linear-gradient(180deg, var(--glass-sheen) 0%, transparent 42%),
+    var(--glass-chrome);
+  border: 1px solid var(--glass-stroke);
+  box-shadow:
+    inset 0 1px 0 var(--glass-inner-highlight),
+    inset 0 -1px 0 var(--glass-rim-bottom),
+    0 6px 24px rgba(20, 24, 40, 0.07);
+  backdrop-filter: blur(var(--glass-blur-thick)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur-thick)) saturate(var(--glass-saturate));
+  position: relative;
+}
+
+.glass-panel-fallback {
+  background:
+    linear-gradient(155deg, var(--glass-sheen) 0%, transparent 46%),
+    var(--glass-panel);
+  border: 1px solid var(--glass-stroke);
+  box-shadow:
+    inset 0 1px 0 var(--glass-inner-highlight),
+    inset 0 -1px 0 var(--glass-rim-bottom),
+    var(--glass-shadow);
+  backdrop-filter: blur(var(--glass-blur-thin)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur-thin)) saturate(var(--glass-saturate));
+}
+
+/* Glisse dialog cards: give them our modal material and spacing. */
+.ldm-modal.lg-dialog {
+  --lg-modal-width: 560px;
+  --lg-modal-height: min(86vh, 720px);
+  --lg-modal-radius: 24px;
+  --lg-scrim: var(--scrim);
+}
+
+.ldm-modal.lg-dialog > .lg-dialog-scrim {
+  background: var(--scrim);
+  backdrop-filter: blur(5px) saturate(120%);
+  -webkit-backdrop-filter: blur(5px) saturate(120%);
+}
+
+.ldm-modal .lg-modal-card.lg-dialog-card.lg-glass {
+  --lg-glass: var(--glass-modal);
+  --lg-blur: 32px;
+  --lg-glass-bend: 0.28;
+  --lg-glass-dispersion: 0.2;
+  --lg-rim-shine: 0.3;
+  border-radius: var(--lg-modal-radius, 24px);
+  box-shadow:
+    inset 0 1px 0 var(--glass-inner-highlight),
+    inset 0 0 0 1px color-mix(in srgb, var(--glass-stroke) 72%, transparent),
+    inset 0 -1px 0 var(--glass-rim-bottom),
+    var(--glass-modal-shadow);
+  background: linear-gradient(160deg, var(--glass-sheen) 0%, transparent 44%), var(--glass-modal);
+}
+
+.ldm-modal .lg-modal-frame,
+.ldm-modal .lg-modal-scroll {
+  min-height: 0;
+}
+
+.ldm-modal .lg-modal-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+/* Compact alert variant built on Glisse Dialog. */
+.ldm-dialog.lg-dialog {
+  --lg-dialog-width: 420px;
+  --lg-dialog-radius: 24px;
+  --lg-scrim: var(--scrim);
+}
+
+.ldm-dialog.lg-dialog > .lg-dialog-scrim {
+  background: var(--scrim);
+  backdrop-filter: blur(5px) saturate(120%);
+  -webkit-backdrop-filter: blur(5px) saturate(120%);
+}
+
+.ldm-dialog .lg-dialog-card.lg-glass {
+  --lg-glass: var(--glass-modal);
+  --lg-blur: 32px;
+  --lg-glass-bend: 0.28;
+  --lg-glass-dispersion: 0.2;
+  --lg-rim-shine: 0.3;
+  box-shadow:
+    inset 0 1px 0 var(--glass-inner-highlight),
+    inset 0 0 0 1px color-mix(in srgb, var(--glass-stroke) 72%, transparent),
+    inset 0 -1px 0 var(--glass-rim-bottom),
+    var(--glass-modal-shadow);
+  padding: 22px 20px 18px;
+}
+
+/* Reduced transparency / higher contrast: solid surfaces, no refraction. */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root {
+    --glass-thick: var(--glass-opaque);
+    --glass-thin: var(--glass-opaque);
+    --glass-chrome: var(--glass-opaque);
+    --glass-panel: var(--glass-opaque);
+    --glass-modal: var(--glass-opaque);
+    --glass-sheen: transparent;
+    --lg-glass: var(--glass-opaque);
+    --lg-blur: 0px;
+  }
+
+  .glass-chrome,
+  .glass-panel-fallback,
+  .glass-thick,
+  .glass-thin,
+  .glass-clear {
+    background: var(--glass-opaque) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--glass-inner-highlight) 55%, transparent),
+      0 4px 18px rgba(0, 0, 0, 0.12);
+  }
+
+  .ldm-modal .lg-dialog-scrim,
+  .ldm-dialog .lg-dialog-scrim {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+html[data-reduce-transparency='true'] {
+  --glass-thick: var(--glass-opaque);
+  --glass-thin: var(--glass-opaque);
+  --glass-chrome: var(--glass-opaque);
+  --glass-panel: var(--glass-opaque);
+  --glass-modal: var(--glass-opaque);
+  --glass-sheen: transparent;
+  --lg-glass: var(--glass-opaque);
+  --lg-blur: 0px;
+}
+
+html[data-reduce-transparency='true'] .glass-chrome,
+html[data-reduce-transparency='true'] .glass-panel-fallback,
+html[data-reduce-transparency='true'] .glass-thick,
+html[data-reduce-transparency='true'] .glass-thin,
+html[data-reduce-transparency='true'] .glass-clear {
+  background: var(--glass-opaque) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-reduce-transparency='true'] .app-ambient {
+  opacity: 0.35;
+}
+
+html[data-reduce-transparency='true'] .app-ambient .ambient-blob {
+  animation: none;
+}

@@ -42,8 +42,12 @@ export function sanitizeFilename(raw: string | null | undefined): string {
     const dot = name.lastIndexOf('.');
     const ext = dot > 0 && name.length - dot <= 12 ? name.slice(dot) : '';
     name = name.slice(0, MAX_FILENAME_LENGTH - ext.length) + ext;
+    // Truncation can leave a trailing dot/space, which Windows silently strips
+    // (the on-disk name would then differ from the name we report).
+    name = name.replace(/[.\s]+$/, '');
   }
-  const stem = name.split('.')[0]?.toUpperCase() ?? '';
+  if (!name) return fallback;
+  const stem = (name.split('.')[0] ?? '').replace(/[.\s]+$/, '').toUpperCase();
   if (WINDOWS_RESERVED.has(stem)) {
     name = `_${name}`;
   }

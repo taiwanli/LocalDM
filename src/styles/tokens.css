@@ -20,12 +20,37 @@
   --tint-soft: rgba(0, 122, 255, 0.12);
   --tint-on: #ffffff;
 
-  --glass-thick: rgba(255, 255, 255, 0.72);
-  --glass-thin: rgba(255, 255, 255, 0.5);
-  --glass-clear: rgba(255, 255, 255, 0.32);
-  --glass-stroke: rgba(255, 255, 255, 0.65);
-  --glass-inner-highlight: rgba(255, 255, 255, 0.85);
-  --glass-shadow: 0 8px 32px rgba(0, 0, 0, 0.08);
+  --glass-thick: rgba(255, 255, 255, 0.68);
+  --glass-thin: rgba(255, 255, 255, 0.46);
+  --glass-clear: rgba(255, 255, 255, 0.26);
+  --glass-chrome: rgba(255, 255, 255, 0.7);
+  --glass-panel: rgba(255, 255, 255, 0.58);
+  --glass-modal: rgba(248, 249, 253, 0.82);
+  --glass-opaque: #f7f8fc;
+  --glass-stroke: rgba(255, 255, 255, 0.68);
+  --glass-stroke-soft: rgba(60, 60, 67, 0.1);
+  --glass-inner-highlight: rgba(255, 255, 255, 0.9);
+  --glass-rim-bottom: rgba(60, 60, 67, 0.06);
+  --glass-sheen: rgba(255, 255, 255, 0.34);
+  --glass-shadow: 0 10px 34px rgba(30, 38, 70, 0.09), 0 1px 2px rgba(30, 38, 70, 0.04);
+  --glass-modal-shadow: 0 28px 80px rgba(20, 24, 40, 0.2), 0 2px 8px rgba(20, 24, 40, 0.06);
+
+  --ambient-base: #edf0f8;
+  --ambient-a: color-mix(in srgb, var(--tint) 28%, transparent);
+  --ambient-b: rgba(104, 132, 255, 0.2);
+  --ambient-c: rgba(70, 190, 235, 0.16);
+
+  --surface-soft: rgba(255, 255, 255, 0.42);
+  --surface-input: rgba(255, 255, 255, 0.52);
+  --surface-input-focus: rgba(255, 255, 255, 0.82);
+  --row-hover: rgba(255, 255, 255, 0.4);
+  --row-selected: color-mix(in srgb, var(--tint) 13%, rgba(255, 255, 255, 0.34));
+  --scrim: rgba(14, 18, 30, 0.24);
+
+  --motion-fast: 120ms;
+  --motion-base: 200ms;
+  --motion-slow: 320ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
   --success: #34c759;
   --warning: #ff9f0a;
@@ -94,12 +119,32 @@
   --tint-soft: rgba(10, 132, 255, 0.2);
   --tint-on: #ffffff;
 
-  --glass-thick: rgba(28, 28, 30, 0.72);
-  --glass-thin: rgba(28, 28, 30, 0.48);
-  --glass-clear: rgba(28, 28, 30, 0.28);
+  --glass-thick: rgba(26, 28, 34, 0.68);
+  --glass-thin: rgba(24, 26, 32, 0.46);
+  --glass-clear: rgba(255, 255, 255, 0.08);
+  --glass-chrome: rgba(24, 26, 32, 0.72);
+  --glass-panel: rgba(24, 26, 32, 0.58);
+  --glass-modal: rgba(26, 28, 34, 0.84);
+  --glass-opaque: #16171c;
   --glass-stroke: rgba(255, 255, 255, 0.14);
-  --glass-inner-highlight: rgba(255, 255, 255, 0.16);
-  --glass-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+  --glass-stroke-soft: rgba(255, 255, 255, 0.07);
+  --glass-inner-highlight: rgba(255, 255, 255, 0.18);
+  --glass-rim-bottom: rgba(0, 0, 0, 0.28);
+  --glass-sheen: rgba(255, 255, 255, 0.09);
+  --glass-shadow: 0 12px 38px rgba(0, 0, 0, 0.46), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --glass-modal-shadow: 0 30px 90px rgba(0, 0, 0, 0.66), 0 2px 8px rgba(0, 0, 0, 0.4);
+
+  --ambient-base: #05060a;
+  --ambient-a: color-mix(in srgb, var(--tint) 24%, transparent);
+  --ambient-b: rgba(88, 86, 214, 0.24);
+  --ambient-c: rgba(44, 158, 214, 0.14);
+
+  --surface-soft: rgba(255, 255, 255, 0.055);
+  --surface-input: rgba(255, 255, 255, 0.07);
+  --surface-input-focus: rgba(255, 255, 255, 0.11);
+  --row-hover: rgba(255, 255, 255, 0.055);
+  --row-selected: color-mix(in srgb, var(--tint) 17%, rgba(255, 255, 255, 0.04));
+  --scrim: rgba(0, 0, 0, 0.48);
 
   --success: #30d158;
   --warning: #ff9f0a;
@@ -196,4 +241,22 @@
   --tint: #98989d;
   --tint-strong: #aeaeb2;
   --tint-soft: rgba(152, 152, 157, 0.18);
+}
+
+/* Glisse 1.0.2 bridge: the library reads these on :root or on a local subtree. */
+:root {
+  --lg-fill: var(--tint);
+  --lg-on: var(--success);
+  --lg-off: color-mix(in srgb, var(--label) 22%, transparent);
+  --lg-destructive: var(--error);
+  --lg-foreground: var(--label);
+  --lg-muted: var(--label-secondary);
+  --lg-glass: var(--glass-panel);
+  --lg-blur: 28px;
+  --lg-glass-bend: 0.22;
+  --lg-glass-dispersion: 0.14;
+  --lg-rim-shine: 0.24;
+  --lg-corner-shape: squircle;
+  --lg-press-stretch: normal;
+  --lg-ease: var(--ease-out);
 }

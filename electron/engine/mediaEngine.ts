@@ -8,8 +8,15 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
-import type { MediaQuality } from '../../shared/types';
-import { cookieBrowserArgs, normalizeDownloadUrl } from '../../shared/media';
+import type { MediaAudioFormat, MediaQuality } from '../../shared/types';
+import {
+  buildMediaExtraArgs,
+  cookieBrowserArgs,
+  normalizeDownloadUrl,
+  parsePlaylistJson,
+  type PlaylistInfo,
+} from '../../shared/media';
+import { assertEnoughDiskSpace } from './postComplete';
 
 export interface MediaFormatInfo {
   formatId: string;
@@ -57,6 +64,10 @@ export interface MediaDownloadOptions {
   cookieBrowser?: string;
   /** Netscape cookies.txt for yt-dlp --cookies */
   cookieFile?: string;
+  /** Download/embed subtitles, thumbnail and optional audio conversion. */
+  subtitles?: boolean;
+  thumbnail?: boolean;
+  audioFormat?: MediaAudioFormat;
 }
 
 const PROGRESS_TEMPLATE =
@@ -277,6 +288,32 @@ export class MediaEngine {
     };
   }
 
+  /**
+   * Probe a URL with `--flat-playlist` so playlists/collections expose their entries.
+   * Returns entries only; single videos produce an empty list.
+   */
+  async probePlaylist(pageUrl: string, headers?: Record<string, string>): Promise<PlaylistInfo> {
+    if (!fs.existsSync(this.ytdlpPath)) {
+      throw new Error(`[MediaEngine] yt-dlp not found: ${this.ytdlpPath}`);
+    }
+    const normalized = normalizeDownloadUrl(pageUrl);
+    const args = [
+      ...this.proxyArgs(),
+      ...this.cookieArgsFor(normalized),
+      ...this.headerArgs(headers),
+      '--no-warnings',
+      '--flat-playlist',
+      '-J',
+      normalized,
+    ];
+    const json = await this.execCapture(args, 60_000);
+    try {
+      return parsePlaylistJson(JSON.parse(json));
+    } catch {
+      throw new Error('[MediaEngine] yt-dlp 播放列表解析返回了无效 JSON');
+    }
+  }
+
   private headerArgs(headers?: Record<string, string>): string[] {
     const args: string[] = [];
     if (!headers) return args;
@@ -311,12 +348,28 @@ export class MediaEngine {
     return args;
   }
 
-  private async execCapture(args: string[]): Promise<string> {
+  private async execCapture(args: string[], timeoutMs = 90_000): Promise<string> {
     return new Promise((resolve, reject) => {
+      let settled = false;
+      let timedOut = false;
       const child = spawn(this.ytdlpPath, args, {
         windowsHide: true,
         env: buildEnv(),
       });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+      }, timeoutMs);
+      const finish = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
       let stdout = '';
       let stderr = '';
       child.stdout.on('data', (chunk: Buffer) => {
@@ -327,24 +380,30 @@ export class MediaEngine {
         stderr += chunk.toString('utf8');
         if (stderr.length > 1024 * 1024) stderr = stderr.slice(-1024 * 1024);
       });
-      child.on('error', reject);
+      child.on('error', (error) => finish(() => reject(error)));
       child.on('close', (code) => {
-        if (code === 0) resolve(stdout);
-        else reject(new Error(`[MediaEngine] yt-dlp exit=${code} ${stderr.slice(-400)}`));
+        if (timedOut) {
+          finish(() => reject(new Error(`[MediaEngine] yt-dlp timed out after ${timeoutMs}ms`)));
+          return;
+        }
+        if (code === 0) finish(() => resolve(stdout));
+        else finish(() => reject(new Error(`[MediaEngine] yt-dlp exit=${code} ${stderr.slice(-400)}`)));
       });
     });
   }
 
   pause(taskId: string): void {
-    this.killIntent.add(taskId);
     const child = this.active.get(taskId);
     if (!child) return;
+    this.killIntent.add(taskId);
     child.kill();
   }
 
   cancel(taskId: string): void {
+    const child = this.active.get(taskId);
+    if (!child) return;
     this.killIntent.add(taskId);
-    this.active.get(taskId)?.kill();
+    child.kill();
   }
 
   async download(
@@ -382,10 +441,20 @@ export class MediaEngine {
     if (rate) {
       args.push('--limit-rate', rate);
     }
+    const hasFfmpeg = fs.existsSync(this.ffmpegPath);
     args.push(...this.proxyArgs(options.proxy));
-    if (fs.existsSync(this.ffmpegPath)) {
+    if (hasFfmpeg) {
       args.push('--ffmpeg-location', path.dirname(this.ffmpegPath));
     }
+    args.push(
+      ...buildMediaExtraArgs({
+        quality: options.audioOnly ? 'audio' : options.quality,
+        subtitles: options.subtitles,
+        thumbnail: options.thumbnail,
+        audioFormat: options.audioFormat,
+        hasFfmpeg,
+      }),
+    );
     args.push(...this.headerArgs(options.headers));
     args.push(...this.cookieArgsFor(normalizedUrl, options.cookieBrowser, options.cookieFile));
     if (isStreamUrl(normalizedUrl)) {
@@ -394,6 +463,8 @@ export class MediaEngine {
     args.push(normalizedUrl);
 
     callbacks.onStatus('resolving');
+    // Drop a stale kill intent left over from an earlier run of the same task id.
+    this.killIntent.delete(taskId);
     const child = spawn(this.ytdlpPath, args, {
       windowsHide: true,
       env: buildEnv(),
@@ -403,6 +474,9 @@ export class MediaEngine {
 
     let stderrTail = '';
     let sawMergeHint = false;
+    let settled = false;
+    let diskChecked = false;
+    let diskError: string | null = null;
 
     await new Promise<void>((resolve, reject) => {
       child.stdout.on('data', (chunk: Buffer) => {
@@ -412,6 +486,23 @@ export class MediaEngine {
           const progress = parseProgressTemplateLine(line);
           if (progress) {
             callbacks.onProgress(progress);
+            // Disk-space preflight: yt-dlp reports total size on the first progress line.
+            if (!diskChecked && progress.totalBytes > 0) {
+              diskChecked = true;
+              const remaining = Math.max(0, progress.totalBytes - Math.max(0, progress.doneBytes || 0));
+              if (remaining > 0) {
+                void assertEnoughDiskSpace(options.saveDir, remaining).catch((error: unknown) => {
+                  if (diskError) return;
+                  diskError = error instanceof Error ? error.message : String(error);
+                  this.killIntent.add(taskId);
+                  try {
+                    child.kill();
+                  } catch {
+                    /* ignore */
+                  }
+                });
+              }
+            }
             continue;
           }
           if (/Merging formats|Fixing MPEG|already been downloaded/i.test(line)) {
@@ -429,21 +520,32 @@ export class MediaEngine {
         if (stderrTail.length > 200 * 1024) stderrTail = stderrTail.slice(-200 * 1024);
       });
       child.on('error', (error) => {
+        if (settled) return;
+        settled = true;
         this.active.delete(taskId);
+        this.killIntent.delete(taskId);
         callbacks.onStatus('failed', error.message);
         reject(error);
       });
       child.on('close', (code, signal) => {
+        if (settled) return;
+        settled = true;
         this.active.delete(taskId);
         const intentional = this.killIntent.has(taskId);
         this.killIntent.delete(taskId);
+        if (diskError) {
+          callbacks.onStatus('failed', diskError);
+          reject(new Error(diskError));
+          return;
+        }
         if (intentional || signal === 'SIGTERM' || signal === 'SIGINT') {
           callbacks.onStatus('paused');
           resolve();
           return;
         }
         if (code === 0) {
-          callbacks.onStatus(sawMergeHint ? 'completed' : 'completed');
+          void sawMergeHint;
+          callbacks.onStatus('completed');
           resolve();
           return;
         }

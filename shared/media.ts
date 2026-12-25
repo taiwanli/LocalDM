@@ -1,4 +1,77 @@
 /** yt-dlp platform hosts (IA alignment; original code). */
+import type { MediaAudioFormat, MediaQuality } from './types';
+
+export const MEDIA_AUDIO_FORMATS: MediaAudioFormat[] = ['', 'mp3', 'm4a', 'opus', 'flac', 'wav'];
+
+export function isMediaAudioFormat(value: unknown): value is MediaAudioFormat {
+  return typeof value === 'string' && (MEDIA_AUDIO_FORMATS as string[]).includes(value);
+}
+
+export interface MediaExtraOptions {
+  quality?: MediaQuality;
+  subtitles?: boolean;
+  thumbnail?: boolean;
+  audioFormat?: MediaAudioFormat;
+  /** True when ffmpeg is available for embedding/remuxing. */
+  hasFfmpeg?: boolean;
+}
+
+/** Extra yt-dlp arguments for subtitles, thumbnails and audio conversion. */
+export function buildMediaExtraArgs(extras: MediaExtraOptions): string[] {
+  const args: string[] = [];
+  if (extras.subtitles) {
+    args.push('--write-subs', '--write-auto-subs', '--sub-langs', 'zh.*,en.*,orig', '--convert-subs', 'srt');
+    if (extras.hasFfmpeg) args.push('--embed-subs');
+  }
+  if (extras.thumbnail) {
+    args.push('--write-thumbnail');
+    if (extras.hasFfmpeg) args.push('--embed-thumbnail');
+  }
+  if (extras.quality === 'audio' && extras.audioFormat && isMediaAudioFormat(extras.audioFormat)) {
+    args.push('--extract-audio', '--audio-format', extras.audioFormat, '--audio-quality', '0');
+  }
+  return args;
+}
+
+export interface PlaylistEntryInfo {
+  id: string;
+  title: string;
+  url: string;
+  duration?: number;
+}
+
+export interface PlaylistInfo {
+  title: string;
+  webpageUrl?: string;
+  entries: PlaylistEntryInfo[];
+}
+
+/** Parse `yt-dlp -J --flat-playlist` output; returns entries with playable URLs only. */
+export function parsePlaylistJson(data: unknown): PlaylistInfo {
+  if (!data || typeof data !== 'object') return { title: '', entries: [] };
+  const root = data as Record<string, unknown>;
+  const title = typeof root.title === 'string' ? root.title : '';
+  const webpageUrl = typeof root.webpage_url === 'string' ? root.webpage_url : undefined;
+  const rawEntries = Array.isArray(root.entries) ? root.entries : [];
+  const entries: PlaylistEntryInfo[] = [];
+  for (const raw of rawEntries) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as Record<string, unknown>;
+    const webpage = typeof entry.webpage_url === 'string' ? entry.webpage_url : '';
+    const url = typeof entry.url === 'string' ? entry.url : '';
+    const playable = /^https?:\/\//i.test(webpage)
+      ? webpage
+      : /^https?:\/\//i.test(url)
+        ? url
+        : '';
+    if (!playable) continue;
+    const id = String(entry.id ?? playable);
+    const entryTitle = String(entry.title ?? id);
+    const duration = typeof entry.duration === 'number' && Number.isFinite(entry.duration) ? entry.duration : undefined;
+    entries.push({ id, title: entryTitle, url: playable, duration });
+  }
+  return { title, webpageUrl, entries };
+}
 export const YTDLP_HOSTS =
   /(^|\.)(youtube\.com|youtu\.be|twitter\.com|x\.com|reddit\.com|redd\.it|tiktok\.com|vimeo\.com|bilibili\.com|facebook\.com|instagram\.com|twitch\.tv|dailymotion\.com|nicovideo\.jp|weibo\.com|douyin\.com|iesdouyin\.com)$/i;
 

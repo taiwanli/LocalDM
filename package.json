@@ -1,6 +1,6 @@
 {
   "name": "localdm",
-  "version": "1.0.1",
+  "version": "1.4.0",
   "private": true,
   "description": "LocalDM — open-source multi-thread download manager for Windows",
   "main": "dist-electron/electron/main.js",
@@ -27,7 +27,8 @@
     "smoke": "node scripts/smoke.mjs",
     "smoke:typecheck": "node scripts/smoke-typecheck.mjs",
     "pack:win": "npm run build && electron-builder --win",
-    "dist:win": "npm run build && electron-builder --win nsis portable"
+    "dist:win": "npm run build && electron-builder --win nsis portable",
+    "e2e": "node scripts/e2e.mjs"
   },
   "build": {
     "appId": "app.localdm.desktop",
@@ -96,6 +97,8 @@
     }
   },
   "dependencies": {
+    "glisse": "1.0.2",
+    "motion": "15.0.3",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

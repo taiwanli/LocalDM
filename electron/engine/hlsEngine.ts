@@ -9,7 +9,8 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { sanitizeFilename } from '../../shared/url';
+import { sanitizeFilename, uniqueFilename } from '../../shared/url';
+import { assertEnoughDiskSpace } from './postComplete';
 
 export interface HlsProgress {
   doneBytes: number;
@@ -131,22 +132,30 @@ export function buildHlsHeaders(user?: Record<string, string>): Record<string, s
   return headers;
 }
 
-async function fetchText(url: string, headers: Record<string, string>): Promise<string> {
-  const res = await fetch(url, { headers, redirect: 'follow' });
+async function fetchText(
+  url: string,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<string> {
+  const res = await fetch(url, { headers, redirect: 'follow', signal });
   if (!res.ok) throw new Error(`[HlsEngine] playlist HTTP ${res.status}`);
   return res.text();
 }
 
 export class HlsEngine {
   private active = new Set<string>();
+  private readonly aborts = new Map<string, AbortController>();
 
   isRunning(taskId: string): boolean {
     return this.active.has(taskId);
   }
 
   pause(taskId: string): void {
-    /* process map handled by caller killing child if needed */
-    void taskId;
+    this.aborts.get(taskId)?.abort();
+  }
+
+  cancel(taskId: string): void {
+    this.aborts.get(taskId)?.abort();
   }
 
   async download(
@@ -158,12 +167,20 @@ export class HlsEngine {
       throw new Error(`[HlsEngine] already running id=${taskId}`);
     }
     this.active.add(taskId);
+    const controller = new AbortController();
+    this.aborts.set(taskId, controller);
+    const signal = controller.signal;
+    const throwIfAborted = (): void => {
+      if (signal.aborted) throw new Error('paused');
+    };
     try {
       callbacks.onStatus('starting');
       const headers = buildHlsHeaders(options.headers);
       await fsp.mkdir(options.saveDir, { recursive: true });
+      throwIfAborted();
 
-      const masterText = await fetchText(options.playlistUrl, headers);
+      const masterText = await fetchText(options.playlistUrl, headers, signal);
+      throwIfAborted();
       let mediaUrl = options.playlistUrl;
       let variants: HlsVariant[] = [];
       if (masterText.includes('#EXT-X-STREAM-INF')) {
@@ -172,7 +189,8 @@ export class HlsEngine {
         if (!picked) throw new Error('[HlsEngine] no HLS variants');
         mediaUrl = picked.uri;
       }
-      const mediaText = await fetchText(mediaUrl, headers);
+      const mediaText = await fetchText(mediaUrl, headers, signal);
+      throwIfAborted();
       const { segments, encrypted } = parseHlsMediaSegments(mediaText, mediaUrl);
       if (encrypted) {
         throw new Error('[HlsEngine] AES encrypted HLS not supported in native path; use yt-dlp');
@@ -181,11 +199,49 @@ export class HlsEngine {
         throw new Error('[HlsEngine] empty media playlist');
       }
 
-      const stem =
+      // Disk-space preflight: estimate from playlist duration × variant bandwidth (when known).
+      if (variants.length) {
+        const picked = pickHlsVariant(variants, options.maxHeight);
+        let durationSec = 0;
+        for (const line of mediaText.split(/\r?\n/)) {
+          const m = /^#EXTINF:\s*([\d.]+)/i.exec(line.trim());
+          if (m) durationSec += Number(m[1]) || 0;
+        }
+        if (!durationSec) {
+          const target = /#EXT-X-TARGETDURATION:\s*(\d+)/i.exec(mediaText);
+          if (target) durationSec = Number(target[1]) * segments.length;
+        }
+        const bandwidth = picked?.bandwidth || 0;
+        if (durationSec > 0 && bandwidth > 0) {
+          const estimatedBytes = Math.ceil((bandwidth * durationSec) / 8);
+          if (estimatedBytes > 0 && Number.isFinite(estimatedBytes)) {
+            await assertEnoughDiskSpace(path.join(options.saveDir, 'preflight'), estimatedBytes);
+          }
+        }
+      }
+
+      const rawStem =
         sanitizeFilename((options.filename || `hls-${Date.now()}`).replace(/\.(m3u8|mp4|ts)$/i, '')) ||
         `hls-${Date.now()}`;
+      // Never overwrite an existing .mp4/.ts: pick a unique stem covering both outputs.
+      const uniqueMp4 = uniqueFilename(options.saveDir, `${rawStem}.mp4`, (p) => {
+        const asTs = p.replace(/\.mp4$/i, '.ts');
+        return fs.existsSync(p) || fs.existsSync(asTs);
+      });
+      const stem = uniqueMp4.replace(/\.mp4$/i, '');
       const tsPath = path.join(options.saveDir, `${stem}.ts`);
       const outMp4 = path.join(options.saveDir, `${stem}.mp4`);
+      // Drop leftover segment parts from an interrupted previous attempt of this name.
+      try {
+        const prefix = `${stem}.ts.p`;
+        for (const entry of await fsp.readdir(options.saveDir)) {
+          if (entry.startsWith(prefix)) {
+            await fsp.rm(path.join(options.saveDir, entry), { force: true }).catch(() => undefined);
+          }
+        }
+      } catch {
+        /* ignore cleanup errors */
+      }
 
       callbacks.onStatus('downloading');
       const concurrency = Math.max(1, Math.min(options.maxConnections || 4, 8));
@@ -197,11 +253,12 @@ export class HlsEngine {
 
       const downloadOne = async (index: number): Promise<void> => {
         const segUrl = segments[index];
-        const res = await fetch(segUrl, { headers, redirect: 'follow' });
+        const res = await fetch(segUrl, { headers, redirect: 'follow', signal });
         if (!res.ok) {
           throw new Error(`[HlsEngine] segment ${index} HTTP ${res.status}`);
         }
         const buf = Buffer.from(await res.arrayBuffer());
+        throwIfAborted();
         const part = `${tsPath}.p${index}`;
         await fsp.writeFile(part, buf);
         sizes[index] = buf.length;
@@ -232,21 +289,46 @@ export class HlsEngine {
       };
 
       const workers: Promise<void>[] = [];
+      let firstError: unknown = null;
       const runNext = async (): Promise<void> => {
         for (;;) {
-          if (cursor >= segments.length) return;
+          if (signal.aborted || cursor >= segments.length) return;
           const i = cursor;
           cursor += 1;
           await downloadOne(i);
         }
       };
-      for (let w = 0; w < concurrency; w += 1) workers.push(runNext());
+      for (let w = 0; w < concurrency; w += 1) {
+        workers.push(
+          (async () => {
+            try {
+              await runNext();
+            } catch (error) {
+              if (!firstError) {
+                firstError = error;
+                // 'worker-error' marks an internal abort so the outer catch reports failure.
+                controller.abort('worker-error');
+              }
+            }
+          })(),
+        );
+      }
       await Promise.all(workers);
+      if (firstError) {
+        if (signal.reason === 'worker-error') {
+          throw firstError instanceof Error ? firstError : new Error(String(firstError));
+        }
+        throw new Error('paused');
+      }
+      throwIfAborted();
 
-      // concat parts in order
+      // concat parts in order — needs room for the joined file alongside remaining parts.
+      const downloadedBytes = sizes.reduce((a, b) => a + b, 0);
+      await assertEnoughDiskSpace(path.join(options.saveDir, 'concat'), Math.max(1, downloadedBytes));
       const concat = await fsp.open(tsPath, 'w');
       try {
         for (let i = 0; i < segments.length; i += 1) {
+          throwIfAborted();
           const part = `${tsPath}.p${i}`;
           const data = await fsp.readFile(part);
           await concat.write(data);
@@ -255,6 +337,7 @@ export class HlsEngine {
       } finally {
         await concat.close();
       }
+      throwIfAborted();
 
       const total = sizes.reduce((a, b) => a + b, 0);
       callbacks.onProgress({
@@ -271,7 +354,9 @@ export class HlsEngine {
       const ffmpeg = options.ffmpegPath && fs.existsSync(options.ffmpegPath) ? options.ffmpegPath : '';
       if (ffmpeg) {
         callbacks.onStatus('merging');
-        await remuxWithFfmpeg(ffmpeg, tsPath, outMp4);
+        await assertEnoughDiskSpace(path.join(options.saveDir, 'remux'), Math.max(1, total));
+        await remuxWithFfmpeg(ffmpeg, tsPath, outMp4, signal);
+        throwIfAborted();
         await fsp.rm(tsPath, { force: true }).catch(() => undefined);
         callbacks.onOutputFile?.(outMp4);
         callbacks.onStatus('completed');
@@ -282,30 +367,60 @@ export class HlsEngine {
       callbacks.onStatus('completed');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (message === 'paused' || (signal.aborted && signal.reason !== 'worker-error')) {
+        callbacks.onStatus('paused');
+        return;
+      }
       callbacks.onStatus('failed', message);
       throw error instanceof Error ? error : new Error(message);
     } finally {
       this.active.delete(taskId);
+      this.aborts.delete(taskId);
     }
   }
 }
 
-function remuxWithFfmpeg(ffmpeg: string, input: string, output: string): Promise<void> {
+function remuxWithFfmpeg(
+  ffmpeg: string,
+  input: string,
+  output: string,
+  signal?: AbortSignal,
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       ffmpeg,
       ['-y', '-i', input, '-c', 'copy', '-movflags', '+faststart', output],
       { windowsHide: true },
     );
+    let settled = false;
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = (): void => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      finish(() => reject(new Error('paused')));
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
     let err = '';
     child.stderr.on('data', (c: Buffer) => {
       err += c.toString();
       if (err.length > 200_000) err = err.slice(-200_000);
     });
-    child.on('error', reject);
+    child.on('error', (error) => finish(() => reject(error)));
     child.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`[HlsEngine] ffmpeg exit=${code} ${err.slice(-300)}`));
+      if (code === 0) finish(() => resolve());
+      else finish(() => reject(new Error(`[HlsEngine] ffmpeg exit=${code} ${err.slice(-300)}`)));
     });
   });
 }

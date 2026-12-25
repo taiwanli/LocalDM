@@ -6,22 +6,39 @@ import {
   Tray,
   clipboard,
   dialog,
+  globalShortcut,
   ipcMain,
   nativeImage,
+  net,
+  safeStorage,
   session,
   shell,
 } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { APP_NAME, API_DEFAULT_PORT, PROTOCOL_SCHEME } from '../shared/constants';
 import {
   DEFAULT_SETTINGS,
+  normalizeTaskPriority,
   type AppSettings,
   type DownloadTask,
   type MediaQuality,
+  type TaskPriority,
   type TaskStatus,
 } from '../shared/types';
+import { isToolKind, TOOL_KINDS, type ToolKind } from '../shared/tools';
+import {
+  installTool,
+  listTools,
+  resolveToolPath,
+  settingsKeyForTool,
+  type FetchLike,
+} from './tools/toolManager';
+import { buildAfterAllCommand, isValidAfterAllAction } from './systemActions';
+import { isAllTasksSettledForPower } from './engine/postComplete';
 import { TaskRunner, clampRunnerSettings } from './engine/taskRunner';
 import { LocalApiServer } from './api/server';
 import {
@@ -29,9 +46,53 @@ import {
   decodeProtocolCapture,
 } from '../shared/protocolUrl';
 import { parseCaptureBody } from './api/protocol';
-import type { CapturePayload } from '../shared/types';
-import { initLogger, log, logError } from './logger';
-import { effectiveHttpProxy, parseProxyUrl } from '../shared/proxy';
+import type {
+  AddTaskOptions,
+  ApiAuditEntry,
+  PlaylistProbeResult,
+  ProxyTestResult,
+  TaskImportResult,
+  TrafficSnapshot,
+  UpdateDownloadResult,
+  UpdateInfo,
+} from '../shared/ipc';
+import type { CapturePayload, DuplicatePolicy, UpdateChannel } from '../shared/types';
+import { deleteTaskLog, getLogDir, initLogger, log, logError } from './logger';
+import {
+  buildProxyBypassRules,
+  effectiveHttpProxy,
+  parseProxyUrl,
+  proxyForUrl,
+} from '../shared/proxy';
+import { effectiveScheduledLimit, msUntilScheduleChange } from '../shared/schedule';
+import { translate } from '../shared/i18n';
+import { isMediaAudioFormat } from '../shared/media';
+import { parseTaskTransfer, serializeTasks } from '../shared/taskTransfer';
+import { TrafficTracker } from './traffic';
+import { SubscriptionManager, fetchFeedText } from './subscriptions';
+import {
+  downloadUpdateAsset,
+  extractChecksumForAsset,
+  fetchLatestRelease,
+  fetchTextAsset,
+  isAllowedUpdateUrl,
+  isPortableAssetName,
+  pickInstallerAsset,
+  sha256FileHex,
+  type FetchLike as UpdateFetchLike,
+  type UpdateAsset,
+  type UpdateProgress,
+} from './updater';
+
+// Isolated profile for automated Electron end-to-end tests.
+if (process.env.LOCALDM_E2E_USER_DATA) {
+  try {
+    fs.mkdirSync(process.env.LOCALDM_E2E_USER_DATA, { recursive: true });
+    app.setPath('userData', process.env.LOCALDM_E2E_USER_DATA);
+  } catch {
+    /* ignore */
+  }
+}
 
 const isDev = !app.isPackaged;
 let mainWindow: BrowserWindow | null = null;
@@ -44,6 +105,67 @@ let isQuitting = false;
 let clipboardTimer: NodeJS.Timeout | null = null;
 let lastClipboardDownload = '';
 let mainWindowTrayHintShown = false;
+let afterAllFired = false;
+let afterAllTimer: NodeJS.Timeout | null = null;
+let scheduleTimer: NodeJS.Timeout | null = null;
+let lastUpdateInfo: UpdateInfo | null = null;
+let trafficTracker: TrafficTracker | null = null;
+let trafficTimer: NodeJS.Timeout | null = null;
+let subscriptionManager: SubscriptionManager | null = null;
+let feedTimer: NodeJS.Timeout | null = null;
+let feedKickTimer: NodeJS.Timeout | null = null;
+let updateTimer: NodeJS.Timeout | null = null;
+let updateKickTimer: NodeJS.Timeout | null = null;
+let updateKicked = false;
+let lastUpdateNotifiedVersion = '';
+let apiAudit: ApiAuditEntry[] = [];
+
+/** Translate using the language saved in settings (main-process menus/tray/notifications). */
+function tr(text: string): string {
+  return translate(text, loadSettings().language);
+}
+
+function isActiveTaskStatus(status: TaskStatus): boolean {
+  return status === 'queued' || status === 'probing' || status === 'downloading' || status === 'merging';
+}
+
+/** Run the configured power/quit action once every unfinished task has settled. */
+function maybeRunAfterAllAction(): void {
+  if (afterAllTimer || afterAllFired || !taskRunner) return;
+  const settings = loadSettings();
+  if (settings.afterAllComplete === 'none') return;
+  if (!isAllTasksSettledForPower(taskRunner.list())) return;
+  afterAllTimer = setTimeout(() => {
+    afterAllTimer = null;
+    if (!taskRunner || afterAllFired) return;
+    const latest = loadSettings();
+    if (latest.afterAllComplete === 'none') return;
+    if (!isAllTasksSettledForPower(taskRunner.list())) return;
+    afterAllFired = true;
+    const action = latest.afterAllComplete;
+    log('afterAll action', action);
+    if (action === 'quit') {
+      app.quit();
+      return;
+    }
+    const spec = buildAfterAllCommand(action);
+    if (!spec) {
+      logError('afterAll unsupported action', action);
+      return;
+    }
+    try {
+      const child = spawn(spec.command, spec.args, {
+        windowsHide: true,
+        stdio: 'ignore',
+        detached: true,
+      });
+      child.on('error', (error) => logError('afterAll spawn failed', error));
+      child.unref();
+    } catch (error) {
+      logError('afterAll failed', error);
+    }
+  }, 1500);
+}
 
 function currentSettings(): AppSettings {
   return loadSettings();
@@ -52,10 +174,28 @@ function currentSettings(): AppSettings {
 function handleTaskSettled(task: DownloadTask, _previousStatus: TaskStatus | undefined): void {
   if (task.status !== 'completed') return;
   const settings = currentSettings();
+  const mismatch = task.checksumStatus === 'mismatch';
+  if (settings.notifyOnComplete && task.duplicateCount && task.duplicateCount > 0 && Notification.isSupported()) {
+    try {
+      new Notification({
+        title: `${APP_NAME} ${tr('发现重复文件')}`,
+        body:
+          settings.language === 'en'
+            ? `${task.filename} matches ${task.duplicateCount} earlier file(s) by SHA-256`
+            : `${task.filename} 与已有文件内容相同（SHA-256）`,
+      }).show();
+    } catch {
+      /* ignore */
+    }
+  }
   if (settings.notifyOnComplete && Notification.isSupported()) {
     const notification = new Notification({
-      title: `${APP_NAME} 下载完成`,
-      body: task.filename,
+      title: mismatch ? `${APP_NAME} ${tr('校验不匹配')}` : `${APP_NAME} ${tr('下载完成')}`,
+      body: mismatch
+        ? settings.language === 'en'
+          ? `${task.filename}: SHA-256 does not match the expected value`
+          : `${task.filename}：SHA-256 与期望值不一致`
+        : task.filename,
     });
     notification.on('click', () => {
       showMainWindow();
@@ -72,6 +212,7 @@ function handleTaskSettled(task: DownloadTask, _previousStatus: TaskStatus | und
       logError('open folder failed', task.savePath, error);
     }
   }
+  maybeRunAfterAllAction();
 }
 
 function userDataDir(): string {
@@ -88,17 +229,52 @@ function tokenPath(): string {
   return path.join(userDataDir(), 'api-token');
 }
 
+const SECRET_SETTING_KEYS = ['proxyPass', 'hfToken', 'hfCookie'] as const;
+const ENC_PREFIX = 'enc:v1:';
+
+function encryptionAvailable(): boolean {
+  try {
+    return safeStorage.isEncryptionAvailable();
+  } catch {
+    return false;
+  }
+}
+
+function encryptSecret(value: string): string {
+  if (!value || value.startsWith(ENC_PREFIX) || !encryptionAvailable()) return value;
+  try {
+    return ENC_PREFIX + safeStorage.encryptString(value).toString('base64');
+  } catch {
+    return value;
+  }
+}
+
+function decryptSecret(value: unknown): string {
+  const text = String(value ?? '');
+  if (!text.startsWith(ENC_PREFIX)) return text;
+  if (!encryptionAvailable()) return '';
+  try {
+    return safeStorage.decryptString(Buffer.from(text.slice(ENC_PREFIX.length), 'base64'));
+  } catch {
+    return '';
+  }
+}
+
 function loadSettings(): AppSettings {
   const fallbackDownloadDir = path.join(app.getPath('downloads'), 'LocalDM');
   try {
     const raw = fs.readFileSync(settingsPath(), 'utf8');
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    return {
+    const merged: AppSettings = {
       ...DEFAULT_SETTINGS,
       ...parsed,
       downloadDir: parsed.downloadDir || fallbackDownloadDir,
       apiPort: parsed.apiPort || API_DEFAULT_PORT,
     };
+    for (const key of SECRET_SETTING_KEYS) {
+      (merged as unknown as Record<string, unknown>)[key] = decryptSecret(parsed[key]);
+    }
+    return merged;
   } catch {
     return {
       ...DEFAULT_SETTINGS,
@@ -109,7 +285,24 @@ function loadSettings(): AppSettings {
 }
 
 function saveSettings(settings: AppSettings): void {
-  fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2), 'utf8');
+  // Secrets (proxy password, HF token/cookie) are stored encrypted with the OS keychain.
+  const onDisk: Record<string, unknown> = { ...settings };
+  for (const key of SECRET_SETTING_KEYS) {
+    onDisk[key] = encryptSecret(String(settings[key] || ''));
+  }
+  const tmp = `${settingsPath()}.tmp`;
+  const payload = JSON.stringify(onDisk, null, 2);
+  try {
+    fs.writeFileSync(tmp, payload, 'utf8');
+    fs.renameSync(tmp, settingsPath());
+  } catch {
+    fs.writeFileSync(settingsPath(), payload, 'utf8');
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 function applyProxyEnv(proxyUrl: string): void {
@@ -124,16 +317,49 @@ function applyProxyEnv(proxyUrl: string): void {
   }
 }
 
-async function applyProxySettings(proxyUrl: string): Promise<void> {
+async function applyProxySettings(proxyUrl: string, bypassDomains = ''): Promise<void> {
   applyProxyEnv(proxyUrl);
   try {
     await session.defaultSession.setProxy({
       proxyRules: (proxyUrl || '').trim() || 'direct://',
-      proxyBypassRules: '<-loopback>',
+      proxyBypassRules: buildProxyBypassRules(bypassDomains),
     });
   } catch (error) {
     logError('apply proxy failed', error);
   }
+}
+
+/** Register global shortcuts from settings (empty string disables a slot). */
+function applyGlobalShortcuts(settings: AppSettings): void {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    /* ignore */
+  }
+  if (process.env.LOCALDM_E2E) return;
+  const register = (accelerator: string, handler: () => void): void => {
+    const value = String(accelerator || '').trim();
+    if (!value) return;
+    try {
+      const ok = globalShortcut.register(value, handler);
+      if (!ok) log('global shortcut rejected', value);
+    } catch (error) {
+      logError('global shortcut failed', value, error);
+    }
+  };
+  register(settings.hotkeyShowWindow, () => {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()) {
+      mainWindow.hide();
+    } else {
+      showMainWindow();
+    }
+  });
+  register(settings.hotkeyPauseAll, () => {
+    if (!taskRunner) return;
+    const tasks = taskRunner.list();
+    const anyRunning = tasks.some((task) => isActiveTaskStatus(task.status));
+    void (anyRunning ? taskRunner.pauseAll() : taskRunner.resumeAll()).then(() => broadcastTasks());
+  });
 }
 
 function applyAutoLaunch(enabled: boolean): void {
@@ -151,17 +377,30 @@ function applyAutoLaunch(enabled: boolean): void {
 
 function ensureApiToken(): string {
   try {
-    return fs.readFileSync(tokenPath(), 'utf8').trim();
+    // An empty token file would lock every strict endpoint (empty === empty is rejected).
+    const existing = fs.readFileSync(tokenPath(), 'utf8').trim();
+    if (existing) return existing;
   } catch {
-    const token = randomUUID().replace(/-/g, '');
-    fs.writeFileSync(tokenPath(), token, { encoding: 'utf8', mode: 0o600 });
-    return token;
+    /* fall through to create a new token */
   }
+  const token = randomUUID().replace(/-/g, '');
+  fs.writeFileSync(tokenPath(), token, { encoding: 'utf8', mode: 0o600 });
+  return token;
 }
 
+let broadcastTimer: NodeJS.Timeout | null = null;
+
+/** Coalesce task-list pushes: progress fires many times per second across workers. */
 function broadcastTasks(): void {
-  if (!mainWindow || mainWindow.isDestroyed() || !taskRunner) return;
-  mainWindow.webContents.send('tasks:updated', taskRunner.list());
+  if (broadcastTimer) return;
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null;
+    if (!taskRunner) return;
+    const list = taskRunner.list();
+    updateSystemProgress(list);
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('tasks:updated', list);
+  }, 120);
 }
 
 function showMainWindow(): void {
@@ -199,6 +438,67 @@ function resolveExtensionDir(): string {
   );
 }
 
+function formatRate(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 B/s';
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+  let value = bytesPerSec;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+/** Add whatever is currently on the clipboard as a download (tray menu action). */
+function addFromClipboard(): void {
+  void (async () => {
+    try {
+      const value = clipboard.readText() as string | Promise<string>;
+      const text = (await Promise.resolve(value)) || '';
+      const classified = classifyClipboardDownloadText(text);
+      if (!classified || !taskRunner) {
+        if (Notification.isSupported()) {
+          new Notification({ title: APP_NAME, body: tr('剪贴板里没有可下载的链接') }).show();
+        }
+        return;
+      }
+      const task = await taskRunner.addFromCapture({ kind: classified.kind, url: classified.url });
+      broadcastTasks();
+      log('tray clipboard add', task.id, classified.url.slice(0, 80));
+    } catch (error) {
+      logError('tray clipboard add failed', error);
+    }
+  })();
+}
+
+function trayMenuTemplate(): Electron.MenuItemConstructorOptions[] {
+  return [
+    { label: tr('显示主窗口'), click: () => showMainWindow() },
+    { label: tr('从剪贴板添加'), click: () => addFromClipboard() },
+    { type: 'separator' },
+    {
+      label: tr('全部暂停'),
+      click: () => {
+        void taskRunner?.pauseAll().then(() => broadcastTasks());
+      },
+    },
+    {
+      label: tr('全部恢复'),
+      click: () => {
+        void taskRunner?.resumeAll().then(() => broadcastTasks());
+      },
+    },
+    { type: 'separator' },
+    { label: tr('退出 LocalDM'), click: () => app.quit() },
+  ];
+}
+
+function refreshTrayMenu(): void {
+  if (!tray || tray.isDestroyed()) return;
+  tray.setContextMenu(Menu.buildFromTemplate(trayMenuTemplate()));
+}
+
 function createTray(): void {
   if (tray) return;
   const iconPath = resolveAppIcon();
@@ -209,36 +509,17 @@ function createTray(): void {
   const image = nativeImage.createFromPath(iconPath);
   tray = new Tray(image);
   tray.setToolTip(APP_NAME);
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: '显示主窗口', click: () => showMainWindow() },
-      { type: 'separator' },
-      {
-        label: '全部暂停',
-        click: () => {
-          void taskRunner?.pauseAll().then(() => broadcastTasks());
-        },
-      },
-      {
-        label: '全部恢复',
-        click: () => {
-          void taskRunner?.resumeAll().then(() => broadcastTasks());
-        },
-      },
-      { type: 'separator' },
-      { label: '退出 LocalDM', click: () => app.quit() },
-    ]),
-  );
+  refreshTrayMenu();
   tray.on('click', () => showMainWindow());
 }
 
 function buildAppMenu(): void {
   const template: Electron.MenuItemConstructorOptions[] = [
     {
-      label: '文件',
+      label: tr('文件'),
       submenu: [
         {
-          label: '添加 URL…',
+          label: tr('添加 URL…'),
           accelerator: 'CmdOrCtrl+N',
           click: () => {
             showMainWindow();
@@ -246,7 +527,7 @@ function buildAppMenu(): void {
           },
         },
         {
-          label: '打开下载目录',
+          label: tr('打开下载目录'),
           click: () => {
             const dir = loadSettings().downloadDir;
             fs.mkdirSync(dir, { recursive: true });
@@ -254,32 +535,32 @@ function buildAppMenu(): void {
           },
         },
         { type: 'separator' },
-        { role: 'quit', label: '退出' },
+        { role: 'quit', label: tr('退出') },
       ],
     },
     {
-      label: '任务',
+      label: tr('任务'),
       submenu: [
         {
-          label: '全部暂停',
+          label: tr('全部暂停'),
           click: () => {
             void taskRunner?.pauseAll().then(() => broadcastTasks());
           },
         },
         {
-          label: '全部恢复',
+          label: tr('全部恢复'),
           click: () => {
             void taskRunner?.resumeAll().then(() => broadcastTasks());
           },
         },
         {
-          label: '清空已完成',
+          label: tr('清空已完成'),
           click: () => {
             void taskRunner?.clearFinished().then(() => broadcastTasks());
           },
         },
         {
-          label: '清空失败',
+          label: tr('清空失败'),
           click: () => {
             void taskRunner?.clearFailed().then(() => broadcastTasks());
           },
@@ -287,17 +568,17 @@ function buildAppMenu(): void {
       ],
     },
     {
-      label: '下载',
+      label: tr('下载'),
       submenu: [
         {
-          label: '设置…',
+          label: tr('设置…'),
           click: () => {
             showMainWindow();
             mainWindow?.webContents.send('menu:action', 'settings');
           },
         },
         {
-          label: '关于 LocalDM',
+          label: tr('关于 LocalDM'),
           click: () => {
             showMainWindow();
             mainWindow?.webContents.send('menu:action', 'about');
@@ -307,6 +588,391 @@ function buildAppMenu(): void {
     },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+/** Refresh tray tooltip and Windows taskbar progress from the live task list. */
+function updateSystemProgress(tasks: DownloadTask[]): void {
+  let active = 0;
+  let totalSpeed = 0;
+  let doneBytes = 0;
+  let totalBytes = 0;
+  for (const task of tasks) {
+    if (task.status === 'downloading' || task.status === 'merging' || task.status === 'probing') {
+      active += 1;
+      totalSpeed += task.speedBps || 0;
+    }
+    if (task.status === 'downloading' || task.status === 'merging' || task.status === 'paused' || task.status === 'queued') {
+      doneBytes += task.doneBytes || 0;
+      totalBytes += task.totalBytes || 0;
+    }
+  }
+  try {
+    if (tray && !tray.isDestroyed()) {
+      tray.setToolTip(
+        active > 0
+          ? `${APP_NAME} · ${tr('下载中')} ${active} · ${formatRate(totalSpeed)}`
+          : APP_NAME,
+      );
+    }
+  } catch {
+    /* ignore tray tooltip errors */
+  }
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (active > 0 && totalBytes > 0) {
+        mainWindow.setProgressBar(Math.min(1, Math.max(0, doneBytes / totalBytes)), { mode: 'normal' });
+      } else if (active > 0) {
+        mainWindow.setProgressBar(2, { mode: 'indeterminate' });
+      } else {
+        mainWindow.setProgressBar(-1);
+      }
+    }
+  } catch {
+    /* ignore taskbar progress errors */
+  }
+  refreshThumbarButtons();
+}
+
+function refreshScheduleTimer(): void {
+  if (scheduleTimer) {
+    clearTimeout(scheduleTimer);
+    scheduleTimer = null;
+  }
+  const settings = loadSettings();
+  if (taskRunner) taskRunner.setGlobalSpeedLimit(effectiveScheduledLimit(settings));
+  const ms = msUntilScheduleChange(settings);
+  if (ms && ms > 0) {
+    scheduleTimer = setTimeout(() => {
+      scheduleTimer = null;
+      refreshScheduleTimer();
+      broadcastTasks();
+    }, Math.min(ms + 500, 2 ** 31 - 1));
+    scheduleTimer.unref?.();
+  }
+}
+
+let thumbarIcon: Electron.NativeImage | null = null;
+let thumbarStateKey = '';
+
+/** Windows taskbar thumbnail buttons: pause all, resume all, open download folder. */
+function refreshThumbarButtons(): void {
+  if (process.platform !== 'win32') return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  let icon = thumbarIcon;
+  if (!icon) {
+    const iconPath = resolveAppIcon();
+    try {
+      icon = fs.existsSync(iconPath)
+        ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
+        : nativeImage.createEmpty();
+    } catch {
+      icon = nativeImage.createEmpty();
+    }
+    thumbarIcon = icon;
+  }
+  const tasks = taskRunner?.list() || [];
+  const activeCount = tasks.filter(
+    (task) => task.status === 'downloading' || task.status === 'probing' || task.status === 'merging',
+  ).length;
+  const resumableCount = tasks.filter((task) => task.status === 'paused' || task.status === 'failed').length;
+  const key = `${activeCount > 0 ? 1 : 0}:${resumableCount > 0 ? 1 : 0}`;
+  if (key === thumbarStateKey) return;
+  thumbarStateKey = key;
+  try {
+    mainWindow.setThumbarButtons([
+      {
+        tooltip: tr('全部暂停'),
+        icon,
+        flags: activeCount > 0 ? ['enabled'] : ['disabled'],
+        click: () => {
+          void taskRunner?.pauseAll().then(() => broadcastTasks());
+        },
+      },
+      {
+        tooltip: tr('全部恢复'),
+        icon,
+        flags: resumableCount > 0 ? ['enabled'] : ['disabled'],
+        click: () => {
+          void taskRunner?.resumeAll().then(() => broadcastTasks());
+        },
+      },
+      {
+        tooltip: tr('打开下载目录'),
+        icon,
+        flags: ['enabled'],
+        click: () => {
+          const dir = loadSettings().downloadDir;
+          fs.mkdirSync(dir, { recursive: true });
+          void shell.openPath(dir);
+        },
+      },
+    ]);
+  } catch (error) {
+    logError('setThumbarButtons failed', error);
+  }
+}
+
+/** Windows Jump List with quick tasks. */
+function refreshJumpList(): void {
+  if (process.platform !== 'win32' || process.env.LOCALDM_E2E) return;
+  try {
+    const exe = process.execPath;
+    const baseArgs = process.defaultApp && process.argv[1] ? [path.resolve(process.argv[1])] : [];
+    const task = (title: string, flag: string) => ({
+      type: 'task' as const,
+      title,
+      program: exe,
+      args: [...baseArgs, flag].join(' '),
+      iconPath: resolveAppIcon(),
+      iconIndex: 0,
+    });
+    app.setJumpList([
+      {
+        type: 'custom',
+        name: APP_NAME,
+        items: [
+          task(tr('添加下载'), '--new-task'),
+          task(tr('打开下载目录'), '--open-downloads'),
+          task(tr('设置'), '--settings'),
+        ],
+      },
+    ]);
+  } catch (error) {
+    logError('setJumpList failed', error);
+  }
+}
+
+function sendMenuActionWhenReady(action: 'add-url' | 'settings' | 'about'): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const send = (): void => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('menu:action', action);
+  };
+  if (mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', send);
+  else send();
+}
+
+/** Handle command-line actions coming from Jump List entries. Returns true when an action ran. */
+function handleLaunchFlags(argv: string[]): boolean {
+  const has = (flag: string): boolean => argv.includes(flag);
+  if (has('--open-downloads')) {
+    const dir = loadSettings().downloadDir;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      void shell.openPath(dir);
+    } catch {
+      /* ignore */
+    }
+    return true;
+  }
+  if (has('--new-task')) {
+    showMainWindow();
+    sendMenuActionWhenReady('add-url');
+    return true;
+  }
+  if (has('--settings')) {
+    showMainWindow();
+    sendMenuActionWhenReady('settings');
+    return true;
+  }
+  return false;
+}
+
+function pushApiAudit(entry: ApiAuditEntry): void {
+  apiAudit.push(entry);
+  if (apiAudit.length > 200) apiAudit = apiAudit.slice(-200);
+  try {
+    log('api', entry.method, entry.path, String(entry.status));
+  } catch {
+    /* ignore */
+  }
+}
+
+function emptyTrafficSnapshot(): TrafficSnapshot {
+  return { totalBytes: 0, todayBytes: 0, byDay: [], activeBps: 0, globalSamples: [], taskSamples: {} };
+}
+
+/** Start periodic stats sampling and push snapshots to the renderer. */
+function startTrafficSampler(): void {
+  if (trafficTimer) clearInterval(trafficTimer);
+  trafficTracker = new TrafficTracker(path.join(userDataDir(), 'traffic-stats.json'));
+  trafficTimer = setInterval(() => {
+    if (!taskRunner || !trafficTracker) return;
+    trafficTracker.sample(taskRunner.list());
+    const snapshot = trafficTracker.snapshot();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('traffic:updated', snapshot);
+    }
+  }, 2000);
+  trafficTimer.unref?.();
+}
+
+function startSubscriptionPolling(): void {
+  if (feedTimer) clearInterval(feedTimer);
+  if (feedKickTimer) clearTimeout(feedKickTimer);
+  subscriptionManager = new SubscriptionManager(path.join(userDataDir(), 'subscriptions.json'), {
+    fetchText: (url, timeoutMs) => fetchFeedText(url, timeoutMs),
+    addTask: async (url, options) => {
+      if (!taskRunner) throw new Error('[RSS] runner not ready');
+      const task = await taskRunner.addFromCapture({
+        kind: 'direct',
+        url,
+        title: options.title,
+        saveDir: options.saveDir,
+        priority: options.priority,
+        mediaQuality: options.mediaQuality,
+      });
+      broadcastTasks();
+      return task;
+    },
+    onUpdated: (feeds) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('subscriptions:updated', feeds);
+      }
+    },
+  });
+  feedTimer = setInterval(() => {
+    void subscriptionManager?.tick();
+  }, 60_000);
+  feedTimer.unref?.();
+  if (!process.env.LOCALDM_E2E) {
+    feedKickTimer = setTimeout(() => {
+      void subscriptionManager?.tick();
+    }, 15_000);
+    feedKickTimer.unref?.();
+  }
+}
+
+async function fetchUpdateForChannel(channel: UpdateChannel): Promise<UpdateInfo> {
+  const fetchImpl: UpdateFetchLike = (input, init) =>
+    net.fetch(input, init as Parameters<typeof net.fetch>[1]);
+  return fetchLatestRelease(fetchImpl, app.getVersion(), 15000, channel);
+}
+
+/** Download an update asset and verify its published checksum; shared by manual and background flows. */
+async function performUpdateDownload(asset: UpdateAsset, info: UpdateInfo | null): Promise<UpdateDownloadResult> {
+  if (!isAllowedUpdateUrl(asset.url)) throw new Error('[IPC] 更新下载地址不在允许范围内');
+  const fetchImpl: UpdateFetchLike = (input, init) =>
+    net.fetch(input, init as Parameters<typeof net.fetch>[1]);
+  const send = (progress: UpdateProgress): void => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('update:progress', progress);
+    }
+  };
+  try {
+    const updatesDir = path.join(userDataDir(), 'updates');
+    const filePath = await downloadUpdateAsset(fetchImpl, asset, updatesDir, send);
+    send({
+      kind: 'update',
+      stage: 'verifying',
+      fileName: asset.name,
+      receivedBytes: 0,
+      totalBytes: 0,
+      percent: 100,
+    });
+    let expected: string | null = null;
+    if (info?.checksumAsset) {
+      const checksumAsset = info.assets.find((a) => a.name === info.checksumAsset);
+      if (checksumAsset && isAllowedUpdateUrl(checksumAsset.url)) {
+        const text = await fetchTextAsset(fetchImpl, checksumAsset);
+        expected = extractChecksumForAsset(text, asset.name);
+      }
+    }
+    const sha256 = await sha256FileHex(filePath);
+    if (expected && expected !== sha256) {
+      await fsp.rm(filePath, { force: true }).catch(() => undefined);
+      throw new Error('[Update] SHA-256 校验失败，安装包已删除');
+    }
+    const size = (await fsp.stat(filePath)).size;
+    send({
+      kind: 'update',
+      stage: 'done',
+      fileName: asset.name,
+      receivedBytes: size,
+      totalBytes: size,
+      percent: 100,
+    });
+    return { path: filePath, sha256, size, verified: Boolean(expected), portable: isPortableAssetName(asset.name) };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    send({
+      kind: 'update',
+      stage: 'error',
+      fileName: asset.name,
+      receivedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      message,
+    });
+    throw error;
+  }
+}
+
+/** Background update check: notify once per version and auto-download when enabled. */
+async function runBackgroundUpdateCheck(): Promise<void> {
+  if (process.env.LOCALDM_E2E) return;
+  const settings = loadSettings();
+  if (!settings.updateAutoCheck) return;
+  try {
+    const info = await fetchUpdateForChannel(settings.updateChannel);
+    lastUpdateInfo = info;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('update:available', info);
+    }
+    if (!info.hasUpdate || info.latestVersion === lastUpdateNotifiedVersion) return;
+    lastUpdateNotifiedVersion = info.latestVersion;
+    if (Notification.isSupported()) {
+      try {
+        new Notification({
+          title: `${APP_NAME} ${tr('发现新版本')}`,
+          body: `v${info.latestVersion}`,
+        }).show();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (settings.updateAutoDownload) {
+      const asset = pickInstallerAsset(info.assets);
+      if (asset) {
+        try {
+          const result = await performUpdateDownload(asset, info);
+          if (Notification.isSupported()) {
+            new Notification({
+              title: `${APP_NAME} ${tr('更新安装包已下载')}`,
+              body: result.portable
+                ? tr('便携版请退出后手动替换')
+                : tr('可在关于页打开安装包'),
+            }).show();
+          }
+        } catch (error) {
+          logError('background update download failed', error);
+        }
+      }
+    }
+  } catch (error) {
+    log('background update check failed', error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** (Re)arm the periodic background update check according to settings. */
+function refreshUpdateAutoTimer(): void {
+  if (updateTimer) {
+    clearInterval(updateTimer);
+    updateTimer = null;
+  }
+  if (process.env.LOCALDM_E2E) return;
+  const settings = loadSettings();
+  if (!settings.updateAutoCheck) return;
+  updateTimer = setInterval(() => {
+    void runBackgroundUpdateCheck();
+  }, 6 * 60 * 60 * 1000);
+  updateTimer.unref?.();
+  if (!updateKicked) {
+    updateKicked = true;
+    updateKickTimer = setTimeout(() => {
+      void runBackgroundUpdateCheck();
+    }, 15_000);
+    updateKickTimer.unref?.();
+  }
 }
 
 function createWindow(): void {
@@ -399,7 +1065,35 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
     proxyUser: String(base.proxyUser || ''),
     proxyPass: String(base.proxyPass || ''),
     autoLaunch: Boolean(base.autoLaunch),
+    archiveOnComplete: Boolean(base.archiveOnComplete),
+    archiveDir: String(base.archiveDir || '').trim(),
+    afterAllComplete: isValidAfterAllAction(base.afterAllComplete) ? base.afterAllComplete : 'none',
+    duplicatePolicy: (['ask', 'skip', 'copy', 'overwrite'] as DuplicatePolicy[]).includes(
+      base.duplicatePolicy as DuplicatePolicy,
+    )
+      ? (base.duplicatePolicy as DuplicatePolicy)
+      : 'ask',
+    scheduleEnabled: Boolean(base.scheduleEnabled),
+    scheduleStart: /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(base.scheduleStart || ''))
+      ? String(base.scheduleStart)
+      : '09:00',
+    scheduleEnd: /^([01]?\d|2[0-3]):[0-5]\d$/.test(String(base.scheduleEnd || ''))
+      ? String(base.scheduleEnd)
+      : '18:00',
+    scheduleLimitBps: Math.max(0, Math.floor(Number(base.scheduleLimitBps) || 0)),
+    language: base.language === 'en' ? 'en' : 'zh',
+    updateChannel: base.updateChannel === 'prerelease' ? 'prerelease' : 'stable',
+    updateAutoCheck: base.updateAutoCheck !== false,
+    updateAutoDownload: Boolean(base.updateAutoDownload),
+    mediaSubtitles: Boolean(base.mediaSubtitles),
+    mediaThumbnail: Boolean(base.mediaThumbnail),
+    mediaAudioFormat: isMediaAudioFormat(base.mediaAudioFormat) ? base.mediaAudioFormat : '',
+    proxyBypassDomains: String(base.proxyBypassDomains || '').trim(),
+    apiReadOnly: Boolean(base.apiReadOnly),
+    hotkeyShowWindow: String(base.hotkeyShowWindow || '').trim(),
+    hotkeyPauseAll: String(base.hotkeyPauseAll || '').trim(),
     onboardingDone: Boolean(base.onboardingDone),
+    reduceTransparency: Boolean(base.reduceTransparency),
     maxRetryCount: Math.max(0, Math.min(10, Math.floor(base.maxRetryCount ?? 2))),
     retryDelayMs: Math.max(0, Math.floor(base.retryDelayMs ?? 3000)),
     hfCookie: String(base.hfCookie || ''),
@@ -450,7 +1144,7 @@ async function applySettingsToRunner(runner: TaskRunner, next: AppSettings): Pro
   const composedProxy = effectiveHttpProxy(next);
   const normalized: AppSettings = { ...next, httpProxy: composedProxy };
   saveSettings(normalized);
-  await applyProxySettings(composedProxy);
+  await applyProxySettings(composedProxy, normalized.proxyBypassDomains);
   applyAutoLaunch(normalized.autoLaunch);
   runner.updateDeps({
     downloadDir: normalized.downloadDir,
@@ -458,11 +1152,15 @@ async function applySettingsToRunner(runner: TaskRunner, next: AppSettings): Pro
     maxConnectionsPerServer: normalized.maxConnectionsPerServer,
     minSegmentBytes: normalized.minSegmentBytes,
     maxConcurrentTasks: normalized.maxConcurrentTasks,
-    globalSpeedLimitBps: normalized.globalSpeedLimitBps,
+    globalSpeedLimitBps: effectiveScheduledLimit(normalized),
     ytdlpPath: normalized.ytdlpPath,
     ffmpegPath: normalized.ffmpegPath,
     defaultMediaQuality: normalized.defaultMediaQuality,
+    mediaSubtitles: normalized.mediaSubtitles,
+    mediaThumbnail: normalized.mediaThumbnail,
+    mediaAudioFormat: normalized.mediaAudioFormat,
     httpProxy: composedProxy,
+    proxyBypassDomains: normalized.proxyBypassDomains,
     maxRetryCount: normalized.maxRetryCount,
     retryDelayMs: normalized.retryDelayMs,
     hfCookie: normalized.hfCookie,
@@ -477,8 +1175,44 @@ async function applySettingsToRunner(runner: TaskRunner, next: AppSettings): Pro
     askVideoQuality: normalized.askVideoQuality,
     useNativeHls: normalized.useNativeHls,
     downloadMode: normalized.downloadMode,
+    archiveOnComplete: normalized.archiveOnComplete,
+    archiveDir: normalized.archiveDir,
     appRoot: app.getAppPath(),
   });
+  scheduleTimer && clearTimeout(scheduleTimer);
+  scheduleTimer = null;
+  refreshScheduleTimer();
+  applyGlobalShortcuts(normalized);
+  refreshUpdateAutoTimer();
+  buildAppMenu();
+  refreshTrayMenu();
+  refreshThumbarButtons();
+}
+
+/** Report completion via system notification; strings follow the saved UI language. */
+function notifyTaskEvent(kind: 'complete' | 'mismatch' | 'captured', body: string): void {
+  if (!Notification.isSupported()) return;
+  const title =
+    kind === 'mismatch'
+      ? `${APP_NAME} ${tr('校验不匹配')}`
+      : kind === 'captured'
+        ? `${APP_NAME} ${tr('已接管下载')}`
+        : `${APP_NAME} ${tr('下载完成')}`;
+  const n = new Notification({ title, body });
+  n.show();
+}
+
+/** Resolve options for external tool detection/installation. */
+function toolResolveOptions(settings: AppSettings) {
+  return {
+    appRoot: app.getAppPath(),
+    userDataDir: userDataDir(),
+    settings: {
+      ytdlpPath: settings.ytdlpPath,
+      ffmpegPath: settings.ffmpegPath,
+      aria2cPath: settings.aria2cPath,
+    },
+  };
 }
 
 function registerIpc(runner: TaskRunner): void {
@@ -492,30 +1226,11 @@ function registerIpc(runner: TaskRunner): void {
         apiPort: apiServer?.port || settings.apiPort,
         tokenRequired: settings.requireApiToken,
         ytdlpAvailable:
-          fs.existsSync(path.join(app.getAppPath(), 'resources/bin/yt-dlp.exe')) ||
-          fs.existsSync(
-            path.join(
-              (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || '',
-              'bin/yt-dlp.exe',
-            ),
-          ),
+          resolveToolPath('yt-dlp', toolResolveOptions(settings)).source !== 'missing',
         ffmpegAvailable:
-          fs.existsSync(path.join(app.getAppPath(), 'resources/bin/ffmpeg.exe')) ||
-          fs.existsSync(
-            path.join(
-              (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || '',
-              'bin/ffmpeg.exe',
-            ),
-          ),
+          resolveToolPath('ffmpeg', toolResolveOptions(settings)).source !== 'missing',
         aria2cAvailable:
-          fs.existsSync(path.join(app.getAppPath(), 'resources/bin/aria2c.exe')) ||
-          fs.existsSync(
-            path.join(
-              (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath || '',
-              'bin/aria2c.exe',
-            ),
-          ) ||
-          Boolean(settings.aria2cPath && fs.existsSync(settings.aria2cPath)),
+          resolveToolPath('aria2c', toolResolveOptions(settings)).source !== 'missing',
         systemTakeoverEnabled: Boolean(settings.systemTakeoverEnabled),
       },
       tokenPreview: `${token.slice(0, 4)}…`,
@@ -578,25 +1293,86 @@ function registerIpc(runner: TaskRunner): void {
     async (
       _event,
       url: string,
-      options?: {
-        headers?: Record<string, string>;
-        mediaQuality?: MediaQuality;
-        saveDir?: string;
-        startPaused?: boolean;
-      },
+      options?: AddTaskOptions,
     ) => {
       if (typeof url !== 'string') throw new Error('[IPC] url must be string');
+      // Overwrite policy: remove existing same-URL tasks (and their files) before adding.
+      if (options?.duplicateAction === 'overwrite') {
+        const dup = runner.findDuplicates(url);
+        for (const old of [...dup.active, ...dup.completed]) {
+          await runner.remove(old.id, true).catch((error: unknown) => {
+            logError('overwrite remove failed', old.id, error);
+          });
+        }
+      }
       const task = await runner.addFromCapture(
         {
           kind: 'direct',
           url,
+          title: options?.title,
           headers: options?.headers,
           saveDir: options?.saveDir,
           startPaused: options?.startPaused,
+          expectedSha256: options?.expectedSha256,
+          priority: options?.priority,
+          scheduledAt: options?.scheduledAt,
+          repeatRule: options?.repeatRule,
+          repeatWeekday: options?.repeatWeekday,
+          repeatTime: options?.repeatTime,
+          repeatCatchUp: options?.repeatCatchUp,
+          mediaSubtitles: options?.mediaSubtitles,
+          mediaThumbnail: options?.mediaThumbnail,
+          mediaAudioFormat: options?.mediaAudioFormat,
         },
         { skipDedupe: true },
       );
       if (options?.mediaQuality) runner.setTaskMediaQuality(task.id, options.mediaQuality);
+      broadcastTasks();
+      return runner.get(task.id) || task;
+    },
+  );
+  ipcMain.handle('tasks:checkDuplicate', async (_event, url: string) => {
+    if (typeof url !== 'string' || !url.trim()) return { active: [], completed: [] };
+    return runner.findDuplicates(url);
+  });
+  ipcMain.handle('tasks:retryNow', async (_event, taskId: string) => {
+    if (typeof taskId !== 'string' || !taskId) throw new Error('[IPC] taskId required');
+    const task = await runner.retryNow(taskId);
+    broadcastTasks();
+    return task;
+  });
+  ipcMain.handle(
+    'tasks:addTorrentFile',
+    async (
+      _event,
+      fileName: string,
+      data: Uint8Array,
+      options?: { priority?: TaskPriority; startPaused?: boolean; scheduledAt?: string },
+    ) => {
+      if (typeof fileName !== 'string' || !/\.torrent$/i.test(fileName)) {
+        throw new Error('[IPC] 仅支持 .torrent 文件');
+      }
+      const bytes = Buffer.from(data || []);
+      if (bytes.length === 0) throw new Error('[IPC] .torrent 文件为空');
+      if (bytes.length > 16 * 1024 * 1024) throw new Error('[IPC] .torrent 文件超过 16 MB 上限');
+      // Bencoded dictionaries always start with 'd'.
+      if (bytes[0] !== 0x64) throw new Error('[IPC] 不是有效的 .torrent 文件');
+      const dir = path.join(userDataDir(), 'torrents');
+      await fsp.mkdir(dir, { recursive: true });
+      const safeName = path.basename(fileName).replace(/[^\w.\-\u4e00-\u9fff]+/g, '_').slice(-80);
+      const stored = path.join(dir, `${randomUUID().slice(0, 8)}-${safeName}`);
+      await fsp.writeFile(stored, bytes);
+      const task = await runner.addFromCapture(
+        {
+          kind: 'torrent',
+          url: stored,
+          suggestedFilename: safeName,
+          priority: options?.priority,
+          startPaused: options?.startPaused,
+          scheduledAt: options?.scheduledAt,
+        },
+        { skipDedupe: true },
+      );
       broadcastTasks();
       return runner.get(task.id) || task;
     },
@@ -611,6 +1387,16 @@ function registerIpc(runner: TaskRunner): void {
   ipcMain.handle('media:probeFormats', async (_event, url: string) => {
     if (typeof url !== 'string' || !url) throw new Error('[IPC] url required');
     return runner.probeMediaFormats(url);
+  });
+  ipcMain.handle('media:probePlaylist', async (_event, url: string): Promise<PlaylistProbeResult | null> => {
+    if (typeof url !== 'string' || !url.trim()) throw new Error('[IPC] url required');
+    const info = await runner.probePlaylist(url.trim());
+    return {
+      title: info.title,
+      webpageUrl: info.webpageUrl,
+      entries: info.entries,
+      isPlaylist: info.entries.length > 0,
+    };
   });
   ipcMain.handle('tasks:pause', async (_event, taskId: string) => {
     await runner.pause(taskId);
@@ -640,6 +1426,33 @@ function registerIpc(runner: TaskRunner): void {
     broadcastTasks();
     return task;
   });
+  ipcMain.handle('tasks:setPriority', async (_event, taskId: string, priority: TaskPriority) => {
+    if (typeof taskId !== 'string' || !taskId) throw new Error('[IPC] taskId required');
+    if (priority !== 0 && priority !== 1 && priority !== 2) throw new Error('[IPC] invalid priority');
+    const task = runner.setTaskPriority(taskId, normalizeTaskPriority(priority));
+    broadcastTasks();
+    return task;
+  });
+  ipcMain.handle('tools:list', async () => listTools(toolResolveOptions(loadSettings())));
+  ipcMain.handle('tools:install', async (_event, kind: ToolKind) => {
+    if (!isToolKind(kind)) throw new Error('[IPC] invalid tool kind');
+    const destDir = path.join(userDataDir(), 'bin');
+    const fetchImpl: FetchLike = (input, init) =>
+      net.fetch(input, init as Parameters<typeof net.fetch>[1]);
+    const installed = await installTool(kind, {
+      destDir,
+      fetchImpl,
+      onProgress: (progress) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tools:progress', progress);
+        }
+      },
+    });
+    const key = settingsKeyForTool(kind);
+    const next = normalizeSettings({ [key]: installed.path } as Partial<AppSettings>);
+    await applySettingsToRunner(runner, next);
+    return listTools(toolResolveOptions(loadSettings()));
+  });
   ipcMain.handle('tasks:remove', async (_event, taskId: string, deleteFiles: boolean) => {
     await runner.remove(taskId, Boolean(deleteFiles));
     broadcastTasks();
@@ -664,10 +1477,313 @@ function registerIpc(runner: TaskRunner): void {
     broadcastTasks();
     return count;
   });
+
+  ipcMain.handle('settings:export', async () => {
+    const stamp = new Date().toISOString().slice(0, 10);
+    const result = await dialog.showSaveDialog({
+      title: tr('导出设置'),
+      defaultPath: path.join(app.getPath('documents'), `LocalDM-settings-${stamp}.json`),
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    const exported: Record<string, unknown> = { ...loadSettings() };
+    // Never export credentials; they are machine/account bound.
+    for (const key of SECRET_SETTING_KEYS) delete exported[key];
+    exported._localdmExport = { version: app.getVersion(), exportedAt: new Date().toISOString() };
+    await fsp.writeFile(result.filePath, JSON.stringify(exported, null, 2), 'utf8');
+    return result.filePath;
+  });
+
+  ipcMain.handle('settings:import', async () => {
+    const result = await dialog.showOpenDialog({
+      title: tr('导入设置'),
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const raw = await fsp.readFile(result.filePaths[0], 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('[IPC] 配置文件格式不正确');
+    }
+    // Only accept known setting keys; secrets are never imported from a file.
+    const partial: Partial<AppSettings> = {};
+    for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof AppSettings)[]) {
+      if (key in parsed && !(SECRET_SETTING_KEYS as readonly string[]).includes(key)) {
+        (partial as Record<string, unknown>)[key] = parsed[key];
+      }
+    }
+    partial.onboardingDone = true;
+    const next = normalizeSettings(partial);
+    await applySettingsToRunner(runner, next);
+    if (next.systemTakeoverEnabled && next.clipboardTakeoverEnabled) startClipboardTakeoverMonitor();
+    else stopClipboardTakeoverMonitor();
+    return next;
+  });
+
+  ipcMain.handle('settings:reset', async () => {
+    const current = loadSettings();
+    const next = normalizeSettings({
+      ...DEFAULT_SETTINGS,
+      downloadDir: current.downloadDir,
+      onboardingDone: true,
+    });
+    await applySettingsToRunner(runner, next);
+    stopClipboardTakeoverMonitor();
+    return next;
+  });
+
+  ipcMain.handle('app:exportDiagnostics', async () => {
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
+    const result = await dialog.showSaveDialog({
+      title: tr('导出诊断包'),
+      defaultPath: path.join(app.getPath('documents'), `LocalDM-diagnostics-${stamp}.zip`),
+      filters: [{ name: 'ZIP', extensions: ['zip'] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    const tmpDir = path.join(userDataDir(), 'tmp-diagnostics');
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+    await fsp.mkdir(tmpDir, { recursive: true });
+    const logDir = getLogDir();
+    if (logDir && fs.existsSync(logDir)) {
+      for (const entry of fs.readdirSync(logDir)) {
+        const full = path.join(logDir, entry);
+        if (entry === 'tasks' || !fs.statSync(full).isFile()) continue;
+        await fsp.copyFile(full, path.join(tmpDir, entry)).catch(() => undefined);
+      }
+      const tasksDir = path.join(logDir, 'tasks');
+      if (fs.existsSync(tasksDir)) {
+        const taskLogs = fs
+          .readdirSync(tasksDir)
+          .map((name) => ({ name, full: path.join(tasksDir, name) }))
+          .filter((x) => fs.statSync(x.full).isFile())
+          .sort((a, b) => fs.statSync(b.full).mtimeMs - fs.statSync(a.full).mtimeMs)
+          .slice(0, 40);
+        await fsp.mkdir(path.join(tmpDir, 'tasks'), { recursive: true });
+        for (const item of taskLogs) {
+          await fsp.copyFile(item.full, path.join(tmpDir, 'tasks', item.name)).catch(() => undefined);
+        }
+      }
+    }
+    const redacted: Record<string, unknown> = { ...loadSettings() };
+    for (const key of SECRET_SETTING_KEYS) {
+      redacted[key] = redacted[key] ? '***' : '';
+    }
+    delete redacted.httpProxy;
+    await fsp.writeFile(path.join(tmpDir, 'settings-redacted.json'), JSON.stringify(redacted, null, 2), 'utf8');
+    const tools = await listTools(toolResolveOptions(loadSettings())).catch(() => []);
+    await fsp.writeFile(path.join(tmpDir, 'tools.json'), JSON.stringify(tools, null, 2), 'utf8');
+    const tasks = runner.list();
+    await fsp.writeFile(
+      path.join(tmpDir, 'info.json'),
+      JSON.stringify(
+        {
+          version: app.getVersion(),
+          electron: process.versions.electron,
+          node: process.versions.node,
+          platform: process.platform,
+          arch: process.arch,
+          apiPort: apiPortBound,
+          tasks: {
+            total: tasks.length,
+            byStatus: tasks.reduce<Record<string, number>>((acc, task) => {
+              acc[task.status] = (acc[task.status] || 0) + 1;
+              return acc;
+            }, {}),
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    const psQuote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `Compress-Archive -Path ${psQuote(path.join(tmpDir, '*'))} -DestinationPath ${psQuote(result.filePath)} -Force`,
+          ],
+          { windowsHide: true, stdio: 'ignore' },
+        );
+        child.on('error', reject);
+        child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`Compress-Archive exit ${code}`))));
+      });
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    return result.filePath;
+  });
+
+  ipcMain.handle('app:checkUpdate', async (_event, channel?: UpdateChannel) => {
+    const settings = loadSettings();
+    const selected: UpdateChannel =
+      channel === 'prerelease' || channel === 'stable' ? channel : settings.updateChannel;
+    const info = await fetchUpdateForChannel(selected);
+    lastUpdateInfo = info;
+    return info;
+  });
+
+  ipcMain.handle('app:downloadUpdate', async (_event, asset: { name?: string; url?: string }) => {
+    if (!asset || typeof asset.url !== 'string' || typeof asset.name !== 'string') {
+      throw new Error('[IPC] invalid update asset');
+    }
+    const known = lastUpdateInfo?.assets.find((a) => a.url === asset.url && a.name === asset.name);
+    const target: UpdateAsset = known || { name: asset.name, url: asset.url, size: 0 };
+    return performUpdateDownload(target, lastUpdateInfo);
+  });
+
+  ipcMain.handle('app:openUpdateFile', async (_event, filePath: string) => {
+    if (typeof filePath !== 'string' || !filePath) throw new Error('[IPC] path required');
+    const updatesDir = path.resolve(userDataDir(), 'updates');
+    const resolved = path.resolve(filePath);
+    if (!resolved.startsWith(updatesDir + path.sep)) throw new Error('[IPC] 不允许打开该路径');
+    if (!fs.existsSync(resolved)) throw new Error('[IPC] 安装包不存在');
+    await shell.openPath(resolved);
+  });
+
+  ipcMain.handle('tasks:export', async (_event, ids?: string[]): Promise<string | null> => {
+    const stamp = new Date().toISOString().slice(0, 10);
+    const result = await dialog.showSaveDialog({
+      title: tr('导出任务记录'),
+      defaultPath: path.join(app.getPath('documents'), `LocalDM-tasks-${stamp}.json`),
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    const tasks = runner.exportTasks(Array.isArray(ids) ? ids : undefined);
+    const content = serializeTasks(tasks, loadSettings().downloadDir);
+    await fsp.writeFile(result.filePath, content, 'utf8');
+    return result.filePath;
+  });
+
+  ipcMain.handle('tasks:import', async (): Promise<TaskImportResult | null> => {
+    const result = await dialog.showOpenDialog({
+      title: tr('导入任务记录'),
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const raw = await fsp.readFile(result.filePaths[0], 'utf8');
+    const parsed = parseTaskTransfer(raw);
+    const imported = runner.importTasks({
+      tasks: parsed.tasks,
+      fromRoot: parsed.rootDir,
+      toRoot: loadSettings().downloadDir,
+    });
+    broadcastTasks();
+    return { ...imported, filePath: result.filePaths[0] };
+  });
+
+  ipcMain.handle('proxy:test', async (_event, proxyUrl: string): Promise<ProxyTestResult> => {
+    const target = String(proxyUrl || '').trim();
+    if (target && !/^(https?|socks5?|socks4):\/\//i.test(target)) {
+      return { ok: false, error: '代理地址格式不正确' };
+    }
+    const started = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const testSession = session.fromPartition(`localdm-proxy-test-${Date.now()}`);
+      await testSession.setProxy({
+        proxyRules: target || 'direct://',
+        proxyBypassRules: '<-loopback>',
+      });
+      const response = await testSession.fetch('https://api.ipify.org?format=json', {
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const text = await response.text();
+      let ip = text.trim();
+      try {
+        const parsed = JSON.parse(text) as { ip?: string };
+        if (parsed && typeof parsed.ip === 'string') ip = parsed.ip;
+      } catch {
+        /* plain text IP */
+      }
+      return { ok: true, latencyMs: Date.now() - started, ip };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, latencyMs: Date.now() - started, error: message };
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  ipcMain.handle('traffic:get', async (): Promise<TrafficSnapshot> => {
+    return trafficTracker ? trafficTracker.snapshot() : emptyTrafficSnapshot();
+  });
+
+  ipcMain.handle('subscriptions:list', async () => subscriptionManager?.list() || []);
+  ipcMain.handle(
+    'subscriptions:save',
+    async (_event, feed: Parameters<SubscriptionManager['save']>[0]) => {
+      if (!subscriptionManager) throw new Error('[IPC] subscription manager not ready');
+      if (!feed || typeof feed !== 'object') throw new Error('[IPC] invalid feed');
+      return subscriptionManager.save(feed);
+    },
+  );
+  ipcMain.handle('subscriptions:remove', async (_event, id: string) => {
+    if (!subscriptionManager) return [];
+    return subscriptionManager.remove(String(id || ''));
+  });
+  ipcMain.handle('subscriptions:check', async (_event, id?: string) => {
+    if (!subscriptionManager) return [];
+    return subscriptionManager.check(typeof id === 'string' && id ? id : undefined);
+  });
+
+  ipcMain.handle('dedupe:scan', async () => runner.getHashIndex().duplicateGroups());
+  ipcMain.handle('dedupe:trash', async (_event, paths: string[]): Promise<number> => {
+    if (!Array.isArray(paths)) throw new Error('[IPC] paths must be an array');
+    const index = runner.getHashIndex();
+    let trashed = 0;
+    const removed: string[] = [];
+    for (const raw of paths) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const target = path.resolve(raw);
+      if (!index.ownsPath(target)) continue;
+      if (!fs.existsSync(target)) {
+        removed.push(target);
+        continue;
+      }
+      try {
+        await shell.trashItem(target);
+        trashed += 1;
+        removed.push(target);
+      } catch (error) {
+        logError('trash duplicate failed', target, error);
+      }
+    }
+    if (removed.length) index.removePaths(removed);
+    return trashed;
+  });
+
+  ipcMain.handle('api:resetToken', async (): Promise<string> => {
+    const token = randomUUID().replace(/-/g, '');
+    fs.writeFileSync(tokenPath(), token, { encoding: 'utf8', mode: 0o600 });
+    apiToken = token;
+    log('API token rotated');
+    return token;
+  });
+  ipcMain.handle('api:getAudit', async (): Promise<ApiAuditEntry[]> => [...apiAudit].reverse());
 }
 
 function startClipboardTakeoverMonitor(): void {
   if (clipboardTimer) return;
+  // Seed with whatever is already on the clipboard: enabling the monitor or launching
+  // the app must not auto-download a stale link copied earlier.
+  try {
+    const seed = clipboard.readText() as unknown;
+    if (typeof seed === 'string') {
+      const seeded = classifyClipboardDownloadText(seed);
+      if (seeded) lastClipboardDownload = seeded.url;
+    }
+  } catch {
+    /* clipboard unavailable — first tick will simply treat current text as new */
+  }
   clipboardTimer = setInterval(() => {
     void (async () => {
       const settings = loadSettings();
@@ -741,7 +1857,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', (_event, argv) => {
-    showMainWindow();
+    if (!handleLaunchFlags(argv)) showMainWindow();
     const protocolArg = argv.find((item) => String(item).startsWith(`${PROTOCOL_SCHEME}://`));
     if (protocolArg) handleLocaldmProtocol(String(protocolArg));
   });
@@ -763,9 +1879,20 @@ if (!gotLock) {
     }
 
     const settings = loadSettings();
+    // Tools pulled via the in-app installer live in userData/bin. If the matching settings
+    // field was cleared, adopt the managed binary so engines still find it after restart.
+    for (const kind of TOOL_KINDS) {
+      const key = settingsKeyForTool(kind);
+      if (!String(settings[key] || '').trim()) {
+        const resolved = resolveToolPath(kind, toolResolveOptions(settings));
+        if (resolved.source === 'managed') {
+          settings[key] = resolved.path;
+        }
+      }
+    }
     apiToken = ensureApiToken();
     fs.mkdirSync(settings.downloadDir, { recursive: true });
-    await applyProxySettings(effectiveHttpProxy(settings));
+    await applyProxySettings(effectiveHttpProxy(settings), settings.proxyBypassDomains);
     applyAutoLaunch(settings.autoLaunch);
     buildAppMenu();
     createTray();
@@ -783,12 +1910,16 @@ if (!gotLock) {
       maxConnectionsPerServer: settings.maxConnectionsPerServer,
       minSegmentBytes: settings.minSegmentBytes,
       maxConcurrentTasks: settings.maxConcurrentTasks,
-      globalSpeedLimitBps: settings.globalSpeedLimitBps,
+      globalSpeedLimitBps: effectiveScheduledLimit(settings),
       appRoot: app.getAppPath(),
       ytdlpPath: settings.ytdlpPath,
       ffmpegPath: settings.ffmpegPath,
       defaultMediaQuality: settings.defaultMediaQuality,
+      mediaSubtitles: settings.mediaSubtitles,
+      mediaThumbnail: settings.mediaThumbnail,
+      mediaAudioFormat: settings.mediaAudioFormat,
       httpProxy: settings.httpProxy,
+      proxyBypassDomains: settings.proxyBypassDomains,
       maxRetryCount: settings.maxRetryCount,
       retryDelayMs: settings.retryDelayMs,
       hfCookie: settings.hfCookie,
@@ -804,27 +1935,39 @@ if (!gotLock) {
       downloadMode: settings.downloadMode,
       btTrackers: settings.btTrackers,
       btMetadataTimeoutSec: settings.btMetadataTimeoutSec,
+      archiveOnComplete: settings.archiveOnComplete,
+      archiveDir: settings.archiveDir,
       onTaskStatusSettled: handleTaskSettled,
     });
-    taskRunner.on('tasks', broadcastTasks);
+    taskRunner.on('tasks', () => {
+      if (taskRunner && taskRunner.list().some((task) => isActiveTaskStatus(task.status))) {
+        afterAllFired = false;
+      }
+      broadcastTasks();
+    });
+    refreshScheduleTimer();
+    updateSystemProgress(taskRunner.list());
+    applyGlobalShortcuts(settings);
+    refreshJumpList();
+    refreshUpdateAutoTimer();
+    startTrafficSampler();
+    startSubscriptionPolling();
 
     const makeApiServer = (port: number): LocalApiServer =>
       new LocalApiServer({
         port,
         token: apiToken,
+        getToken: () => apiToken,
         requireToken: settings.requireApiToken,
+        getRequireToken: () => Boolean(loadSettings().requireApiToken),
+        getReadOnly: () => Boolean(loadSettings().apiReadOnly),
+        onAudit: pushApiAudit,
         getSystemTakeoverEnabled: () => Boolean(loadSettings().systemTakeoverEnabled),
         onCapture: async (payload) => {
           const task = await taskRunner!.addFromCapture(payload);
           broadcastTasks();
           try {
-            if (Notification.isSupported()) {
-              const n = new Notification({
-                title: `${APP_NAME} 已接管下载`,
-                body: task.filename || task.url.slice(0, 80),
-              });
-              n.show();
-            }
+            notifyTaskEvent('captured', task.filename || task.url.slice(0, 80));
           } catch {
             /* ignore */
           }
@@ -846,16 +1989,51 @@ if (!gotLock) {
             await taskRunner!.resume(id);
             broadcastTasks();
           },
+          retry: async (id) => {
+            const task = await taskRunner!.retryNow(id);
+            broadcastTasks();
+            return task;
+          },
           remove: async (id, deleteFiles) => {
             await taskRunner!.remove(id, deleteFiles);
             broadcastTasks();
           },
         },
+        stats: () => {
+          const tasks = taskRunner!.list();
+          const byStatus: Record<string, number> = {};
+          const byCategory: Record<string, number> = {};
+          let totalSpeedBps = 0;
+          for (const task of tasks) {
+            byStatus[task.status] = (byStatus[task.status] || 0) + 1;
+            byCategory[task.category] = (byCategory[task.category] || 0) + 1;
+            if (task.status === 'downloading' || task.status === 'merging') totalSpeedBps += task.speedBps || 0;
+          }
+          const settingsNow = loadSettings();
+          return {
+            total: tasks.length,
+            byStatus,
+            byCategory,
+            totalSpeedBps,
+            globalSpeedLimitBps: effectiveScheduledLimit(settingsNow),
+            scheduledWindowActive:
+              effectiveScheduledLimit(settingsNow) !== Math.max(0, settingsNow.globalSpeedLimitBps),
+            downloadMode: settingsNow.downloadMode,
+            uptimeSeconds: Math.floor(process.uptime()),
+          };
+        },
+        tools: () => listTools(toolResolveOptions(loadSettings())),
+        version: () => app.getVersion(),
         settings: {
           get: () => loadSettings(),
           update: async (partial) => {
             const next = normalizeSettings(partial as Partial<AppSettings>);
             await applySettingsToRunner(taskRunner!, next);
+            if (next.systemTakeoverEnabled && next.clipboardTakeoverEnabled) {
+              startClipboardTakeoverMonitor();
+            } else {
+              stopClipboardTakeoverMonitor();
+            }
             return next;
           },
         },
@@ -886,6 +2064,7 @@ if (!gotLock) {
 
     registerIpc(taskRunner);
     createWindow();
+    handleLaunchFlags(process.argv);
 
     const coldProtocol = process.argv.find((item) =>
       String(item).startsWith(`${PROTOCOL_SCHEME}://`),
@@ -901,6 +2080,22 @@ if (!gotLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     stopClipboardTakeoverMonitor();
+    if (trafficTimer) clearInterval(trafficTimer);
+    if (feedTimer) clearInterval(feedTimer);
+    if (feedKickTimer) clearTimeout(feedKickTimer);
+    if (updateTimer) clearInterval(updateTimer);
+    if (updateKickTimer) clearTimeout(updateKickTimer);
+    if (scheduleTimer) clearTimeout(scheduleTimer);
+    try {
+      globalShortcut.unregisterAll();
+    } catch {
+      /* ignore */
+    }
+    try {
+      trafficTracker?.flush(true);
+    } catch {
+      /* ignore */
+    }
     void apiServer?.stop();
     void import('./engine/torrentEngine')
       .then((m) => m.getAria2Daemon().shutdown())

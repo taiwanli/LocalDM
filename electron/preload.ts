@@ -1,11 +1,33 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import type { AppSettings, DownloadTask, MediaQuality } from '../shared/types';
-import type { BootstrapPayload, LocalDmBridge, MenuAction } from '../shared/ipc';
+import type { AppSettings, DownloadTask, MediaQuality, TaskPriority, UpdateChannel } from '../shared/types';
+import type { ToolInfo, ToolKind, ToolProgress } from '../shared/tools';
+import type {
+  AddTaskOptions,
+  ApiAuditEntry,
+  BootstrapPayload,
+  DuplicateCheckResult,
+  DuplicateGroup,
+  FeedCheckResult,
+  LocalDmBridge,
+  MenuAction,
+  PlaylistProbeResult,
+  ProxyTestResult,
+  SubscriptionFeed,
+  TaskImportResult,
+  TrafficSnapshot,
+  UpdateDownloadResult,
+  UpdateInfo,
+  UpdateProgress,
+} from '../shared/ipc';
 
 const api: LocalDmBridge = {
   getBootstrap: () => ipcRenderer.invoke('app:getBootstrap') as Promise<BootstrapPayload>,
   saveSettings: (partial: Partial<AppSettings>) =>
     ipcRenderer.invoke('app:saveSettings', partial) as Promise<AppSettings>,
+  exportSettings: () => ipcRenderer.invoke('settings:export') as Promise<string | null>,
+  importSettings: () => ipcRenderer.invoke('settings:import') as Promise<AppSettings | null>,
+  resetSettings: () => ipcRenderer.invoke('settings:reset') as Promise<AppSettings>,
+  exportDiagnostics: () => ipcRenderer.invoke('app:exportDiagnostics') as Promise<string | null>,
   getTheme: () => ipcRenderer.invoke('app:getTheme') as Promise<AppSettings['theme']>,
   getExtensionStatus: () =>
     ipcRenderer.invoke('app:getExtensionStatus') as Promise<{
@@ -14,19 +36,24 @@ const api: LocalDmBridge = {
     }>,
   copyText: (text: string) => ipcRenderer.invoke('app:copyText', text) as Promise<boolean>,
   listTasks: () => ipcRenderer.invoke('tasks:list') as Promise<DownloadTask[]>,
-  addTaskUrl: (
-    url: string,
-    options?: {
-      headers?: Record<string, string>;
-      mediaQuality?: MediaQuality;
-      saveDir?: string;
-      startPaused?: boolean;
-    },
-  ) => ipcRenderer.invoke('tasks:addUrl', url, options) as Promise<DownloadTask>,
+  addTaskUrl: (url: string, options?: AddTaskOptions) =>
+    ipcRenderer.invoke('tasks:addUrl', url, options) as Promise<DownloadTask>,
+  addTorrentFile: (
+    fileName: string,
+    data: Uint8Array,
+    options?: { priority?: TaskPriority; startPaused?: boolean; scheduledAt?: string },
+  ) =>
+    ipcRenderer.invoke('tasks:addTorrentFile', fileName, data, options) as Promise<DownloadTask>,
+  checkDuplicate: (url: string) =>
+    ipcRenderer.invoke('tasks:checkDuplicate', url) as Promise<DuplicateCheckResult>,
+  retryTask: (taskId: string) =>
+    ipcRenderer.invoke('tasks:retryNow', taskId) as Promise<DownloadTask>,
   chooseDirectory: () =>
     ipcRenderer.invoke('dialog:chooseDirectory') as Promise<string | null>,
   probeMediaFormats: (url: string) =>
     ipcRenderer.invoke('media:probeFormats', url) as Promise<import('../shared/types').MediaFormatList | null>,
+  probePlaylist: (url: string) =>
+    ipcRenderer.invoke('media:probePlaylist', url) as Promise<PlaylistProbeResult | null>,
   pauseTask: (taskId: string) => ipcRenderer.invoke('tasks:pause', taskId) as Promise<void>,
   resumeTask: (taskId: string) => ipcRenderer.invoke('tasks:resume', taskId) as Promise<void>,
   cancelTask: (taskId: string) => ipcRenderer.invoke('tasks:cancel', taskId) as Promise<void>,
@@ -34,8 +61,74 @@ const api: LocalDmBridge = {
     ipcRenderer.invoke('tasks:setSpeedLimit', taskId, limitBps) as Promise<DownloadTask>,
   setTaskMediaQuality: (taskId: string, quality: MediaQuality) =>
     ipcRenderer.invoke('tasks:setMediaQuality', taskId, quality) as Promise<DownloadTask>,
+  setTaskPriority: (taskId: string, priority: TaskPriority) =>
+    ipcRenderer.invoke('tasks:setPriority', taskId, priority) as Promise<DownloadTask>,
   removeTask: (taskId: string, deleteFiles: boolean) =>
     ipcRenderer.invoke('tasks:remove', taskId, deleteFiles) as Promise<void>,
+  checkTools: () => ipcRenderer.invoke('tools:list') as Promise<ToolInfo[]>,
+  installTool: (kind: ToolKind) => ipcRenderer.invoke('tools:install', kind) as Promise<ToolInfo[]>,
+  onToolsProgress: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: ToolProgress) => listener(progress);
+    ipcRenderer.on('tools:progress', handler);
+    return () => {
+      ipcRenderer.removeListener('tools:progress', handler);
+    };
+  },
+  checkUpdate: (channel?: UpdateChannel) =>
+    ipcRenderer.invoke('app:checkUpdate', channel) as Promise<UpdateInfo>,
+  downloadUpdate: (asset) =>
+    ipcRenderer.invoke('app:downloadUpdate', asset) as Promise<UpdateDownloadResult>,
+  openUpdateFile: (filePath: string) =>
+    ipcRenderer.invoke('app:openUpdateFile', filePath) as Promise<void>,
+  onUpdateProgress: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: UpdateProgress) => listener(progress);
+    ipcRenderer.on('update:progress', handler);
+    return () => {
+      ipcRenderer.removeListener('update:progress', handler);
+    };
+  },
+  onUpdateAvailable: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, info: UpdateInfo) => listener(info);
+    ipcRenderer.on('update:available', handler);
+    return () => {
+      ipcRenderer.removeListener('update:available', handler);
+    };
+  },
+  exportTasks: (ids?: string[]) =>
+    ipcRenderer.invoke('tasks:export', ids) as Promise<string | null>,
+  importTasks: () => ipcRenderer.invoke('tasks:import') as Promise<TaskImportResult | null>,
+  testProxy: (proxyUrl: string) =>
+    ipcRenderer.invoke('proxy:test', proxyUrl) as Promise<ProxyTestResult>,
+  getTraffic: () => ipcRenderer.invoke('traffic:get') as Promise<TrafficSnapshot>,
+  onTrafficUpdated: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, snapshot: TrafficSnapshot) =>
+      listener(snapshot);
+    ipcRenderer.on('traffic:updated', handler);
+    return () => {
+      ipcRenderer.removeListener('traffic:updated', handler);
+    };
+  },
+  listSubscriptions: () =>
+    ipcRenderer.invoke('subscriptions:list') as Promise<SubscriptionFeed[]>,
+  saveSubscription: (feed) =>
+    ipcRenderer.invoke('subscriptions:save', feed) as Promise<SubscriptionFeed[]>,
+  removeSubscription: (id: string) =>
+    ipcRenderer.invoke('subscriptions:remove', id) as Promise<SubscriptionFeed[]>,
+  checkSubscriptions: (id?: string) =>
+    ipcRenderer.invoke('subscriptions:check', id) as Promise<FeedCheckResult[]>,
+  onSubscriptionsUpdated: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, feeds: SubscriptionFeed[]) =>
+      listener(feeds);
+    ipcRenderer.on('subscriptions:updated', handler);
+    return () => {
+      ipcRenderer.removeListener('subscriptions:updated', handler);
+    };
+  },
+  scanDuplicates: () => ipcRenderer.invoke('dedupe:scan') as Promise<DuplicateGroup[]>,
+  trashDuplicateFiles: (paths: string[]) =>
+    ipcRenderer.invoke('dedupe:trash', paths) as Promise<number>,
+  resetApiToken: () => ipcRenderer.invoke('api:resetToken') as Promise<string>,
+  getApiAudit: () => ipcRenderer.invoke('api:getAudit') as Promise<ApiAuditEntry[]>,
   pauseAllTasks: () => ipcRenderer.invoke('tasks:pauseAll') as Promise<number>,
   resumeAllTasks: () => ipcRenderer.invoke('tasks:resumeAll') as Promise<number>,
   clearFinishedTasks: () => ipcRenderer.invoke('tasks:clearFinished') as Promise<number>,

@@ -1,4 +1,7 @@
 @import './tokens.css';
+@import './glass.css';
+@import './motion.css';
+@import './components.css';
 
 *,
 *::before,
@@ -18,14 +21,16 @@ body {
   font-size: var(--text-15);
   line-height: 1.4;
   color: var(--label);
-  background: var(--bg);
+  background: var(--ambient-base);
   -webkit-font-smoothing: antialiased;
   user-select: none;
+  overflow: hidden;
 }
 
 button,
 input,
-textarea {
+textarea,
+select {
   font: inherit;
   color: inherit;
 }
@@ -37,191 +42,13 @@ button {
   padding: 0;
 }
 
-/* —— Liquid Glass utilities —— */
-.glass-thick,
-.glass-thin,
-.glass-clear {
-  border: 1px solid var(--glass-stroke);
-  box-shadow: var(--glass-shadow);
-  position: relative;
-}
-
-.glass-thick {
-  background: var(--glass-thick);
-  backdrop-filter: blur(var(--glass-blur-thick)) saturate(var(--glass-saturate));
-  -webkit-backdrop-filter: blur(var(--glass-blur-thick))
-    saturate(var(--glass-saturate));
-}
-
-.glass-thin {
-  background: var(--glass-thin);
-  backdrop-filter: blur(var(--glass-blur-thin)) saturate(var(--glass-saturate));
-  -webkit-backdrop-filter: blur(var(--glass-blur-thin))
-    saturate(var(--glass-saturate));
-}
-
-.glass-clear {
-  background: var(--glass-clear);
-}
-
-.glass-thick::before,
-.glass-thin::before {
-  content: '';
-  pointer-events: none;
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  border-top: 1px solid var(--glass-inner-highlight);
-  opacity: 0.9;
-}
-
-/* —— Controls (iOS liquid glass pixel pass) —— */
-.btn-primary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 36px;
-  padding: 0 18px;
-  border-radius: var(--radius-full);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--tint) 92%, #fff) 0%, var(--tint) 55%, var(--tint-strong) 100%);
-  color: var(--tint-on);
-  font-size: var(--text-13);
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.28),
-    0 1px 2px rgba(0, 0, 0, 0.12);
-  transition: transform 0.12s ease, filter 0.12s ease;
-}
-
-.btn-primary:hover:not(:disabled) {
-  filter: brightness(1.04);
-}
-
-.btn-primary:active:not(:disabled) {
-  transform: scale(0.98);
-}
-
-.btn-primary:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-  box-shadow: none;
-}
-
-.btn-secondary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 34px;
-  padding: 0 14px;
-  border-radius: var(--radius-full);
-  background: var(--fill);
-  color: var(--label);
-  font-size: var(--text-13);
-  font-weight: 500;
-  border: 1px solid color-mix(in srgb, var(--separator) 80%, transparent);
-  transition: background 0.12s ease, transform 0.12s ease;
-}
-
-.btn-secondary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--fill) 70%, var(--bg-elevated));
-}
-
-.btn-secondary:active:not(:disabled) {
-  transform: scale(0.98);
-}
-
-.btn-secondary:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.btn-ghost {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 32px;
-  min-width: 40px;
-  padding: 0 10px;
-  border-radius: var(--radius-md);
-  color: var(--label);
-  transition: background 0.12s ease;
-}
-
-.btn-ghost:hover {
-  background: var(--fill);
-}
-
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
 }
 
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: var(--radius-full);
-  font-size: var(--text-12);
-  font-weight: 500;
-  background: var(--fill);
-  color: var(--label-secondary);
-  border: 1px solid transparent;
-}
-
-.status-pill[data-status='downloading'] {
-  background: var(--tint-soft);
-  color: var(--tint);
-  border-color: color-mix(in srgb, var(--tint) 22%, transparent);
-}
-
-.status-pill[data-status='completed'] {
-  background: color-mix(in srgb, var(--success) 18%, transparent);
-  color: var(--success);
-  border-color: color-mix(in srgb, var(--success) 24%, transparent);
-}
-
-.status-pill[data-status='paused'] {
-  background: color-mix(in srgb, var(--warning) 18%, transparent);
-  color: var(--warning);
-  border-color: color-mix(in srgb, var(--warning) 24%, transparent);
-}
-
-.status-pill[data-status='failed'] {
-  background: color-mix(in srgb, var(--error) 16%, transparent);
-  color: var(--error);
-  border-color: color-mix(in srgb, var(--error) 22%, transparent);
-}
-
-.progress-track {
-  height: var(--progress-height, 6px);
-  border-radius: var(--radius-full);
-  background: var(--separator);
-  overflow: hidden;
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--label) 4%, transparent);
-}
-
-.progress-fill {
-  height: 100%;
-  border-radius: var(--radius-full);
-  background: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--tint) 80%, #fff) 0%,
-    var(--tint) 100%
-  );
-  transition: width 0.2s ease;
-}
-
-.progress-fill[data-done='true'] {
-  background: linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--success) 75%, #fff) 0%,
-    var(--success) 100%
-  );
-}
-
-/* Focus — soft iOS-like ring */
+/* Shared focus treatment: quiet enough for glass, clear on keyboard. */
 :focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
@@ -230,15 +57,252 @@ button {
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible {
-  outline: 2px solid var(--tint);
+  outline: 2px solid color-mix(in srgb, var(--tint) 70%, transparent);
   outline-offset: 1px;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation: none !important;
-    transition: none !important;
-  }
+::selection {
+  background: color-mix(in srgb, var(--tint) 28%, transparent);
+}
+
+/* Scrollbars that sit quietly on glass. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--label) 22%, transparent) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--label) 20%, transparent);
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--label) 34%, transparent);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* —— Status pill ——————————————————————————————————————————————— */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-full);
+  font-size: var(--text-12);
+  font-weight: 500;
+  line-height: 1.2;
+  background: var(--fill);
+  color: var(--label-secondary);
+  border: 1px solid transparent;
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+}
+
+.status-pill::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.7;
+  flex: none;
+}
+
+.status-pill[data-status='downloading'] {
+  background: var(--tint-soft);
+  color: var(--tint);
+  border-color: color-mix(in srgb, var(--tint) 24%, transparent);
+}
+
+.status-pill[data-status='downloading']::before {
+  opacity: 1;
+  animation: ldm-pulse-dot 1.8s ease-in-out infinite;
+}
+
+.status-pill[data-status='completed'] {
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 26%, transparent);
+}
+
+.status-pill[data-status='paused'],
+.status-pill[data-status='queued'] {
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 24%, transparent);
+}
+
+.status-pill[data-status='failed'] {
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  color: var(--error);
+  border-color: color-mix(in srgb, var(--error) 24%, transparent);
+}
+
+.status-pill[data-status='merging'] {
+  background: color-mix(in srgb, var(--tint) 14%, transparent);
+  color: var(--tint);
+  border-color: color-mix(in srgb, var(--tint) 24%, transparent);
+}
+
+/* —— Progress —————————————————————————————————————————————————— */
+.progress-track {
+  height: var(--progress-height, 6px);
+  border-radius: var(--radius-full);
+  background: color-mix(in srgb, var(--label) 9%, transparent);
+  overflow: hidden;
+  box-shadow: inset 0 1px 1px color-mix(in srgb, var(--label) 6%, transparent);
+}
+
+.progress-fill {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  transform-origin: left center;
+  transform: scaleX(var(--progress, 0));
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--tint) 78%, #fff) 0%,
+    var(--tint) 100%
+  );
+  box-shadow: 0 0 10px color-mix(in srgb, var(--tint) 26%, transparent);
+  transition: transform 220ms linear;
+  overflow: hidden;
+}
+
+.progress-fill[data-done='true'] {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--success) 76%, #fff) 0%,
+    var(--success) 100%
+  );
+  box-shadow: 0 0 10px color-mix(in srgb, var(--success) 28%, transparent);
+}
+
+.progress-fill[data-active='true']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 0%,
+    transparent 38%,
+    rgba(255, 255, 255, 0.55) 50%,
+    transparent 62%,
+    transparent 100%
+  );
+  transform: translateX(-100%);
+  animation: ldm-progress-sheen 2.4s ease-in-out infinite;
+}
+
+/* —— Legacy text buttons (only for content not migrated to AppButton) —— */
+.btn-primary,
+.btn-secondary,
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: var(--radius-full);
+  font-size: var(--text-13);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out),
+    opacity var(--motion-fast) var(--ease-out);
+}
+
+.btn-primary {
+  min-height: 32px;
+  padding: 0 16px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--tint) 90%, #fff) 0%,
+    var(--tint) 58%,
+    var(--tint-strong) 100%
+  );
+  color: var(--tint-on);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    0 2px 8px color-mix(in srgb, var(--tint) 26%, transparent);
+}
+
+.btn-secondary {
+  min-height: 32px;
+  padding: 0 14px;
+  background: var(--surface-input);
+  color: var(--label);
+  border: 1px solid var(--separator);
+}
+
+.btn-ghost {
+  min-height: 32px;
+  min-width: 32px;
+  padding: 0 8px;
+  color: var(--label-secondary);
+}
+
+.btn-primary:hover:not(:disabled),
+.btn-secondary:hover:not(:disabled),
+.btn-ghost:hover:not(:disabled) {
+  filter: brightness(1.04);
+  background-color: var(--surface-input-focus);
+}
+
+.btn-primary:active:not(:disabled),
+.btn-secondary:active:not(:disabled),
+.btn-ghost:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.btn-primary:disabled,
+.btn-secondary:disabled,
+.btn-ghost:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* —— Legacy glass utility aliases ——————————————————————————————— */
+.glass-thick {
+  background: var(--glass-thick);
+  backdrop-filter: blur(var(--glass-blur-thick)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur-thick)) saturate(var(--glass-saturate));
+}
+
+.glass-thin {
+  background: var(--glass-thin);
+  backdrop-filter: blur(var(--glass-blur-thin)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur-thin)) saturate(var(--glass-saturate));
+}
+
+.glass-clear {
+  background: var(--glass-clear);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+}
+
+.glass-thick,
+.glass-thin,
+.glass-clear {
+  border: 1px solid var(--glass-stroke);
+  box-shadow:
+    inset 0 1px 0 var(--glass-inner-highlight),
+    inset 0 -1px 0 var(--glass-rim-bottom),
+    var(--glass-shadow);
+  position: relative;
 }
