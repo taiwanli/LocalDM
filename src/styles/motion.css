@@ -1,0 +1,161 @@
+/* Ambient background, small state loops and reduced-motion rules.
+   Larger choreography (list rows, sidebar indicator, toast) runs through Motion. */
+
+.app-ambient {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--ambient-base);
+}
+
+.app-ambient::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(120% 90% at 50% 0%, transparent 55%, color-mix(in srgb, var(--ambient-base) 80%, #000 20%) 100%);
+  opacity: 0.35;
+}
+
+.ambient-blob {
+  position: absolute;
+  border-radius: 50%;
+  will-change: transform;
+  opacity: 0.9;
+}
+
+.blob-a {
+  width: 62vw;
+  height: 62vw;
+  left: -14vw;
+  top: -24vh;
+  background: radial-gradient(circle at 50% 50%, var(--ambient-a) 0%, transparent 68%);
+  animation: ldm-ambient-a 36s ease-in-out infinite alternate;
+}
+
+.blob-b {
+  width: 56vw;
+  height: 56vw;
+  right: -16vw;
+  top: -12vh;
+  background: radial-gradient(circle at 50% 50%, var(--ambient-b) 0%, transparent 68%);
+  animation: ldm-ambient-b 42s ease-in-out infinite alternate;
+}
+
+.blob-c {
+  width: 58vw;
+  height: 58vw;
+  left: 22vw;
+  bottom: -32vh;
+  background: radial-gradient(circle at 50% 50%, var(--ambient-c) 0%, transparent 68%);
+  animation: ldm-ambient-c 46s ease-in-out infinite alternate;
+}
+
+@keyframes ldm-ambient-a {
+  from {
+    transform: translate3d(-2%, -1%, 0) scale(1);
+  }
+  to {
+    transform: translate3d(5%, 4%, 0) scale(1.08);
+  }
+}
+
+@keyframes ldm-ambient-b {
+  from {
+    transform: translate3d(2%, -3%, 0) scale(1.04);
+  }
+  to {
+    transform: translate3d(-5%, 4%, 0) scale(0.96);
+  }
+}
+
+@keyframes ldm-ambient-c {
+  from {
+    transform: translate3d(-3%, 2%, 0) scale(0.98);
+  }
+  to {
+    transform: translate3d(4%, -5%, 0) scale(1.1);
+  }
+}
+
+@keyframes ldm-pulse-dot {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent);
+    opacity: 1;
+  }
+  50% {
+    box-shadow: 0 0 0 4px transparent;
+    opacity: 0.55;
+  }
+}
+
+@keyframes ldm-progress-sheen {
+  0% {
+    transform: translateX(-100%);
+  }
+  55%,
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes ldm-complete-glow {
+  0% {
+    filter: brightness(1);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 42%, transparent);
+  }
+  45% {
+    filter: brightness(1.18);
+    box-shadow: 0 0 14px 4px color-mix(in srgb, var(--success) 32%, transparent);
+  }
+  100% {
+    filter: brightness(1);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--success) 28%, transparent);
+  }
+}
+
+@keyframes ldm-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ldm-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.85;
+  }
+  50% {
+    transform: scale(1.18);
+    opacity: 1;
+  }
+}
+
+.progress-fill[data-done='true'] {
+  animation: ldm-complete-glow 420ms var(--ease-out) 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    scroll-behavior: auto !important;
+  }
+
+  .progress-fill {
+    transition: none !important;
+  }
+
+  .app-ambient .ambient-blob {
+    animation: none !important;
+  }
+}

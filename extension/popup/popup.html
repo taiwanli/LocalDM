@@ -71,13 +71,30 @@
       }
       .item {
         display: grid;
-        grid-template-columns: 1fr auto;
+        grid-template-columns: auto 1fr auto;
         gap: 6px;
         align-items: center;
         font-size: 12px;
         padding: 6px 0;
         border-bottom: 1px solid rgba(60, 60, 67, 0.08);
       }
+      .item-check { margin: 0; }
+      .batch-bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 8px;
+      }
+      .batch-bar select {
+        flex: 1;
+        height: 28px;
+        border-radius: 8px;
+        border: 1px solid rgba(60, 60, 67, 0.18);
+        background: #fff;
+        font-size: 12px;
+      }
+      .batch-check { margin: 0; white-space: nowrap; }
+      button:disabled { opacity: 0.45; cursor: default; }
       .item .url {
         overflow: hidden;
         text-overflow: ellipsis;
@@ -107,6 +124,16 @@
     <button id="save" type="button">保存设置</button>
     <button id="refresh" class="secondary" type="button">刷新本页资源</button>
     <button id="sendPage" class="secondary" type="button">按当前页面送入 LocalDM</button>
+    <div class="batch-bar">
+      <select id="typeFilter" title="按类型筛选">
+        <option value="all">全部类型</option>
+        <option value="video">视频 / 流</option>
+        <option value="audio">音频</option>
+        <option value="other">其他文件</option>
+      </select>
+      <label class="check batch-check"><input id="selectAll" type="checkbox" /> 全选</label>
+    </div>
+    <button id="sendSelected" class="secondary" type="button" disabled>批量送入选中 (0)</button>
     <div class="list" id="list"></div>
     <script src="popup.js"></script>
   </body>

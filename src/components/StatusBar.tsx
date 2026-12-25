@@ -1,5 +1,7 @@
-import { formatSpeed } from '../utils/format';
+import { formatBytes, formatSpeed } from '../utils/format';
 import { DOWNLOAD_MODE_LABELS } from '@shared/types';
+import type { TrafficSnapshot } from '@shared/ipc';
+import { t } from '../i18n';
 import type { DownloadMode } from '@shared/types';
 
 export type ExtensionStatus = 'unknown' | 'checking' | 'ok' | 'down';
@@ -10,6 +12,7 @@ interface Props {
   downloadDir: string;
   downloadMode?: DownloadMode;
   extensionStatus?: ExtensionStatus;
+  traffic?: TrafficSnapshot | null;
   onOpenAbout?: () => void;
 }
 
@@ -26,63 +29,41 @@ export function StatusBar({
   downloadDir,
   downloadMode = 'balanced',
   extensionStatus = 'unknown',
+  traffic,
   onOpenAbout,
 }: Props) {
   const modeLabel = DOWNLOAD_MODE_LABELS[downloadMode] || DOWNLOAD_MODE_LABELS.balanced;
   return (
-    <footer className="statusbar glass-thin">
-      <span>
-        {taskCount} 个任务 · 总速度{' '}
-        <span className="mono">{formatSpeed(totalSpeed)}</span>
-        {' '}· 模式 <strong className="mode-tag">{modeLabel}</strong>
-      </span>
-      <button
-        type="button"
-        className={`ext-pill ext-${extensionStatus}`}
-        title={extensionStatus === 'down' ? '点击查看如何加载扩展' : '浏览器扩展连通状态'}
-        onClick={() => {
-          if (extensionStatus === 'down') onOpenAbout?.();
-        }}
-      >
-        {EXT_LABEL[extensionStatus]}
-      </button>
-      <span className="dir mono">{downloadDir}</span>
-      <style>{`
-        .statusbar {
-          margin: 0 var(--space-3) var(--space-3);
-          border-radius: var(--radius-md);
-          min-height: var(--statusbar-height);
-          display: flex;
-          align-items: center;
-          gap: 10px;
-          justify-content: space-between;
-          padding: 0 var(--space-4);
-          font-size: var(--text-12);
-          color: var(--label-secondary);
-        }
-        .mode-tag { color: var(--label); font-weight: 600; }
-        .dir { max-width: 36%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .ext-pill {
-          flex-shrink: 0;
-          border: 1px solid var(--separator);
-          border-radius: var(--radius-full);
-          padding: 2px 10px;
-          font-size: var(--text-12);
-          background: var(--fill);
-          color: var(--label-secondary);
-        }
-        .ext-pill.ext-ok {
-          border-color: color-mix(in srgb, var(--success) 40%, transparent);
-          color: var(--success);
-          background: color-mix(in srgb, var(--success) 12%, transparent);
-        }
-        .ext-pill.ext-down {
-          border-color: color-mix(in srgb, var(--warning) 45%, transparent);
-          color: var(--warning);
-          background: color-mix(in srgb, var(--warning) 12%, transparent);
-          cursor: pointer;
-        }
-      `}</style>
+    <footer className="statusbar glass-chrome">
+      <div className="status-summary">
+        <span>
+          {t('个任务 · 总速度')} {taskCount}{' '}
+          <span className="mono status-speed">{formatSpeed(totalSpeed)}</span>
+          {' '}· {t('模式')} <strong className="mode-tag">{t(modeLabel)}</strong>
+        </span>
+        {traffic && (
+          <span className="status-traffic">
+            {t('今日')} <span className="mono">{formatBytes(traffic.todayBytes)}</span>
+            {' '}/ {t('累计')} <span className="mono">{formatBytes(traffic.totalBytes)}</span>
+          </span>
+        )}
+      </div>
+      <div className="status-right">
+        <button
+          type="button"
+          className={`ext-pill ext-${extensionStatus}`}
+          title={extensionStatus === 'down' ? t('点击查看如何加载扩展') : t('浏览器扩展连通状态')}
+          onClick={() => {
+            if (extensionStatus === 'down') onOpenAbout?.();
+          }}
+        >
+          <span className="ext-dot" aria-hidden="true" />
+          {t(EXT_LABEL[extensionStatus])}
+        </button>
+        <span className="dir mono" title={downloadDir}>
+          {downloadDir}
+        </span>
+      </div>
     </footer>
   );
 }

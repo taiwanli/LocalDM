@@ -27,16 +27,20 @@
     } catch {
       /* keep raw */
     }
-    chrome.runtime.sendMessage({
-      type: 'localdm:sniff-seen',
-      resource: {
-        url,
-        title: document.title || '',
-        filename: (url.split('/').pop() || '').split('?')[0] || 'media',
-        source,
-        bytes: extra && extra.bytes,
-      },
-    });
+    try {
+      chrome.runtime.sendMessage({
+        type: 'localdm:sniff-seen',
+        resource: {
+          url,
+          title: document.title || '',
+          filename: (url.split('/').pop() || '').split('?')[0] || 'media',
+          source,
+          bytes: extra && extra.bytes,
+        },
+      });
+    } catch {
+      /* extension context invalidated (reload/update) — ignore */
+    }
   }
 
   function ensureStyles() {
@@ -88,15 +92,19 @@
           kind = url && /^https?:/i.test(url) && MEDIA_RE.test(url) ? 'sniffed-media' : 'direct';
           if (!url || !/^https?:/i.test(url)) url = location.href;
         }
-        chrome.runtime.sendMessage({
-          type: 'localdm:capture',
-          payload: {
-            kind,
-            url,
-            pageUrl: location.href,
-            title: document.title || '',
-          },
-        });
+        try {
+          chrome.runtime.sendMessage({
+            type: 'localdm:capture',
+            payload: {
+              kind,
+              url,
+              pageUrl: location.href,
+              title: document.title || '',
+            },
+          });
+        } catch {
+          /* extension context invalidated — ignore */
+        }
         btn.style.display = 'none';
       });
       document.documentElement.appendChild(btn);

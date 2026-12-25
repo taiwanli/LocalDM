@@ -6,6 +6,7 @@ import type {
   ThemePreference,
 } from '@shared/types';
 import { CATEGORY_LABELS } from '@shared/types';
+import { filterTaskList } from '@shared/taskQuery';
 
 export const DEMO_TASKS: DownloadTask[] = [
   {
@@ -95,23 +96,9 @@ export function filterTasks(
   tasks: DownloadTask[],
   bucket: StatusBucket,
   category: Category | null,
+  query = '',
 ): DownloadTask[] {
-  return tasks.filter((t) => {
-    if (
-      bucket === 'active' &&
-      !(
-        t.status === 'downloading' ||
-        t.status === 'queued' ||
-        t.status === 'probing' ||
-        t.status === 'paused' ||
-        t.status === 'merging'
-      )
-    )
-      return false;
-    if (bucket === 'completed' && t.status !== 'completed') return false;
-    if (category && t.category !== category) return false;
-    return true;
-  });
+  return filterTaskList(tasks, bucket, category, query);
 }
 
 export function totalSpeed(tasks: DownloadTask[]): number {

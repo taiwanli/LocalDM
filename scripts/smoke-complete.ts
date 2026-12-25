@@ -93,6 +93,12 @@ async function main(): Promise<void> {
   });
   const doneTask = await runner.addUrl('http://127.0.0.1:18770/file');
   await waitFor(() => runner.get(doneTask.id)?.status === 'completed', 20000, 'runner complete');
+  // Settle hook now fires after post-completion checksum/archive work, so wait for it.
+  await waitFor(
+    () => settleLog.some((item) => item.id === doneTask.id && item.status === 'completed'),
+    10000,
+    'settle hook completed',
+  );
   assert(
     settleLog.some((item) => item.id === doneTask.id && item.status === 'completed'),
     'settle hook received completed',

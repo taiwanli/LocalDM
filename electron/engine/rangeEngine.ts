@@ -10,6 +10,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import type { DownloadTask, SegmentProgress } from "../../shared/types";
 import { SpeedGovernor } from "./speedGovernor";
+import { assertEnoughDiskSpace } from "./postComplete";
 import { applyContentTypeExtension, uniqueFilename } from "../../shared/url";
 import {
   adaptiveCooldownMs,
@@ -63,6 +64,11 @@ export interface EngineOptions {
   probeMaxRounds?: number;
   /** Auto-degrade connections on WAF/rate-limit (567/403/429…). */
   adaptiveDegrade?: boolean;
+  /**
+   * Atomically pick and reserve a unique destination name for this task.
+   * TaskRunner uses it so concurrent tasks with the same URL/filename never share a save path.
+   */
+  claimSavePath?: (taskId: string, saveDir: string, proposedName: string) => string;
 }
 
 export function planSegments(
@@ -137,8 +143,10 @@ interface SidecarFile {
   updatedAt: string;
 }
 
-function sidecarPathFor(sidecarDir: string, taskId: string): string {
-  return path.join(sidecarDir, `${taskId}.meta.json`);
+/** Windows forbids `:` etc. in filenames; composite ids like `<id>::torrent-meta` must be sanitized. */
+export function sidecarPathFor(sidecarDir: string, taskId: string): string {
+  const safeId = String(taskId || 'task').replace(/[^\w.-]/g, '_').slice(0, 120);
+  return path.join(sidecarDir, `${safeId}.meta.json`);
 }
 
 async function writeSidecar(sidecarDir: string, taskId: string, data: SidecarFile): Promise<void> {
@@ -184,10 +192,11 @@ export function canResumeFromSidecar(
 ): boolean {
   if (!sidecar) return false;
   if (remote.size > 0 && sidecar.totalLength !== remote.size) return false;
-  if (sidecar.etag && remote.etag && sidecar.etag !== remote.etag) return false;
-  if (
-    !sidecar.etag &&
-    !remote.etag &&
+  // If either side carries a strong validator, both must match — a missing ETag on the
+  // remote side means we cannot prove the resource is unchanged, so restart instead.
+  if (sidecar.etag || remote.etag) {
+    if (sidecar.etag !== remote.etag) return false;
+  } else if (
     sidecar.lastModified &&
     remote.lastModified &&
     sidecar.lastModified !== remote.lastModified
@@ -337,10 +346,16 @@ export class RangeEngine {
     return created;
   }
 
-  async probe(url: string, headers: Record<string, string> = {}): Promise<ProbeResult> {
+  async probe(
+    url: string,
+    headers: Record<string, string> = {},
+    signal?: AbortSignal,
+  ): Promise<ProbeResult> {
     const merged = buildRequestHeaders(headers);
     let currentUrl = url;
     let lastStatus = 0;
+    const timeoutSignal = AbortSignal.timeout(30_000);
+    const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
     for (let hop = 0; hop <= 6; hop += 1) {
       // Open-ended GET Range (not bytes=0-0 / HEAD-only): some signed CDNs bind
@@ -349,6 +364,7 @@ export class RangeEngine {
         method: "GET",
         headers: { ...merged, Range: "bytes=0-" },
         redirect: "manual",
+        signal: requestSignal,
       });
       lastStatus = response.status;
 
@@ -370,6 +386,7 @@ export class RangeEngine {
           method: "GET",
           headers: merged,
           redirect: "manual",
+          signal: requestSignal,
         });
         lastStatus = response.status;
       }
@@ -468,15 +485,43 @@ export class RangeEngine {
     let lastFlushAt = 0;
     let windowBytes = 0;
     let windowStartedAt = Date.now();
+    let handle: fsp.FileHandle | null = null;
+    let persistFn: ((force?: boolean) => Promise<void>) | null = null;
+    let internalAbort = new AbortController();
+    let collapseRequested = false;
+    let collapseSwitches = 0;
+
+    const interrupted = (): boolean => abort.signal.aborted || internalAbort.signal.aborted;
+    const runSignal = (): AbortSignal => AbortSignal.any([abort.signal, internalAbort.signal]);
+    const sleepInterruptible = (ms: number): Promise<void> =>
+      new Promise((resolve) => {
+        if (interrupted() || ms <= 0) {
+          resolve();
+          return;
+        }
+        const userSig = abort.signal;
+        const internalSig = internalAbort.signal;
+        const done = () => {
+          clearTimeout(timer);
+          userSig.removeEventListener("abort", done);
+          internalSig.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, ms);
+        userSig.addEventListener("abort", done, { once: true });
+        internalSig.addEventListener("abort", done, { once: true });
+      });
 
     try {
       callbacks.onStatus(task.id, "probing");
       let probe: ProbeResult | null = null;
       let probeRound = 0;
       while (!probe) {
+        if (abort.signal.aborted) throw new Error("aborted");
         try {
-          probe = await this.probe(task.url, task.headers);
+          probe = await this.probe(task.url, task.headers, abort.signal);
         } catch (error) {
+          if (abort.signal.aborted) throw new Error("aborted");
           const message = error instanceof Error ? error.message : String(error);
           const statusMatch = /status=(\d+)/.exec(message);
           const status = statusMatch ? Number(statusMatch[1]) : 0;
@@ -486,9 +531,10 @@ export class RangeEngine {
           if (!isRateLimitedStatus(status) || probeRound > maxRounds) throw error;
           const wait = Math.min(baseWait * 2 ** (probeRound - 1), 120000);
           callbacks.onStatus(task.id, "probing");
-          await new Promise((resolve) => setTimeout(resolve, wait));
+          await sleepInterruptible(wait);
         }
       }
+      if (abort.signal.aborted) throw new Error("aborted");
       if (probe.size <= 0 && !probe.acceptRanges) {
         throw new Error(`[RangeEngine] cannot determine remote size url=${task.url}`);
       }
@@ -523,16 +569,37 @@ export class RangeEngine {
       let resolvedName = path.basename(task.savePath);
       let resolvedPath = task.savePath;
       const sidecar = isResume ? await readSidecar(options.sidecarDir, task.id) : null;
-      const resumeOk = isResume && canResumeFromSidecar(sidecar, probe);
+      let resumeOk =
+        isResume &&
+        !!sidecar &&
+        sidecar.url === task.url &&
+        sidecar.partPath === `${task.savePath}.part` &&
+        canResumeFromSidecar(sidecar, probe);
+      if (resumeOk && sidecar) {
+        // A sidecar without its matching .part data would leave zero-filled holes.
+        try {
+          const st = await fsp.stat(sidecar.partPath);
+          let maxWritten = 0;
+          for (const seg of sidecar.segments) {
+            // Only segments with actual progress prove bytes exist on disk.
+            if (seg.done > 0) maxWritten = Math.max(maxWritten, seg.start + seg.done);
+          }
+          if (!st.isFile() || st.size < maxWritten) resumeOk = false;
+        } catch {
+          resumeOk = false;
+        }
+      }
       if (!resumeOk) {
         const generic = !resolvedName || /^download(_\d+)?(\.[^.]+)?$/i.test(resolvedName);
         if (probe.filename && (generic || !/\.[A-Za-z0-9]{1,12}$/.test(resolvedName))) {
           resolvedName = probe.filename;
         }
         resolvedName = applyContentTypeExtension(resolvedName, probe.contentType);
-        resolvedName = uniqueFilename(saveDir, resolvedName, (p) => {
-          return fs.existsSync(p) || fs.existsSync(`${p}.part`);
-        });
+        resolvedName = options.claimSavePath
+          ? options.claimSavePath(task.id, saveDir, resolvedName)
+          : uniqueFilename(saveDir, resolvedName, (p) => {
+              return fs.existsSync(p) || fs.existsSync(`${p}.part`);
+            });
         resolvedPath = path.join(saveDir, resolvedName);
         if (resolvedPath !== task.savePath) {
           callbacks.onPathResolved?.(task.id, resolvedPath, resolvedName);
@@ -545,7 +612,7 @@ export class RangeEngine {
         segments = sidecar.segments.map((segment) => ({ ...segment }));
       } else {
         if (isResume) {
-          await fsp.rm(partPath, { force: true });
+          await fsp.rm(partPath, { force: true }).catch(() => undefined);
         }
         segments = probe.acceptRanges
           ? planSegments(probe.size, live.connections, options.minSegmentBytes)
@@ -553,10 +620,19 @@ export class RangeEngine {
       }
 
       const totalLength = resumeOk && sidecar ? sidecar.totalLength : probe.size;
-      const handle = await fsp.open(partPath, fs.constants.O_RDWR | fs.constants.O_CREAT);
-      const persist = async (force = false) => {
+      const expectedSize = totalLength > 0 ? totalLength : probe.size;
+      // Preflight: fail fast instead of filling the drive to 0 bytes.
+      const alreadyDone = resumeOk && sidecar ? sumDone(sidecar.segments) : 0;
+      await assertEnoughDiskSpace(resolvedPath, Math.max(0, probe.size - alreadyDone));
+      if (abort.signal.aborted) throw new Error("aborted");
+      handle = await fsp.open(partPath, fs.constants.O_RDWR | fs.constants.O_CREAT);
+      const fh: fsp.FileHandle = handle;
+      if (!resumeOk) await fh.truncate(0).catch(() => undefined);
+
+      let persistChain: Promise<void> = Promise.resolve();
+      const persist = (force = false): Promise<void> => {
         const now = Date.now();
-        if (!force && now - lastFlushAt < flushIntervalMs) return;
+        if (!force && now - lastFlushAt < flushIntervalMs) return Promise.resolve();
         lastFlushAt = now;
         const snapshot: SidecarFile = {
           url: task.url,
@@ -567,8 +643,13 @@ export class RangeEngine {
           partPath,
           updatedAt: new Date().toISOString(),
         };
-        await writeSidecar(options.sidecarDir, task.id, snapshot);
+        // Serialize writes so concurrent workers never race on the same tmp file.
+        persistChain = persistChain
+          .then(() => writeSidecar(options.sidecarDir, task.id, snapshot))
+          .catch(() => undefined);
+        return persistChain;
       };
+      persistFn = persist;
 
       callbacks.onStatus(task.id, "downloading");
       await persist(true);
@@ -596,7 +677,7 @@ export class RangeEngine {
 
       const sharedBackoff = async (status: number, segment: SegmentProgress): Promise<void> => {
         if (!adaptiveOn) {
-          await new Promise((r) => setTimeout(r, adaptiveCooldownMs(1, options.probeCooldownMs ?? 8000)));
+          await sleepInterruptible(adaptiveCooldownMs(1, options.probeCooldownMs ?? 8000));
           return;
         }
         if (live.cooldown) {
@@ -620,10 +701,10 @@ export class RangeEngine {
         });
         callbacks.onStatus(task.id, "downloading", message);
         live.cooldown = (async () => {
-          await new Promise((r) => setTimeout(r, wait));
+          await sleepInterruptible(wait);
           // Re-probe original URL for a fresh CDN signature when possible.
           try {
-            const re = await this.probe(task.url, task.headers);
+            const re = await this.probe(task.url, task.headers, runSignal());
             if (re.url) downloadUrlRef.url = re.url;
           } catch {
             /* keep last url */
@@ -677,6 +758,7 @@ export class RangeEngine {
         try {
           while (segment.start + segment.done < segment.end) {
             if (abort.signal.aborted) throw new Error("aborted");
+            if (internalAbort.signal.aborted) throw new Error("collapse-switch");
             const start = segment.start + segment.done;
             const end = segment.end - 1;
             let response: Response;
@@ -686,25 +768,31 @@ export class RangeEngine {
                 method: "GET",
                 headers: buildRequestHeaders(task.headers, { start, end }),
                 redirect: "follow",
-                signal: abort.signal,
+                signal: runSignal(),
               });
             } catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
               if (abort.signal.aborted) throw new Error("aborted");
+              if (internalAbort.signal.aborted) throw new Error("collapse-switch");
               // Network/stack errors are not WAF rate-limits — fail the segment
               // and let TaskRunner's retry budget handle them.
-              throw error instanceof Error ? error : new Error(message);
+              throw error instanceof Error ? error : new Error(String(error));
             }
-            if (response.status === 200 && (end > start || segments.length > 1)) {
-              await response.body?.cancel().catch(() => undefined);
-              live.connections = 1;
-              callbacks.onAdaptive?.(task.id, {
-                effectiveConnections: 1,
-                message: "服务器忽略 Range，已切换单连接",
-              });
-              throw new Error(
-                `[RangeEngine] server ignored Range status=200 collapse taskId=${task.id}`,
-              );
+            if (response.status === 200) {
+              // A 200 is only legitimate when this request asked for the whole file.
+              const wholeFile = start === 0 && end >= expectedSize - 1;
+              if (!wholeFile) {
+                await response.body?.cancel().catch(() => undefined);
+                live.connections = 1;
+                callbacks.onAdaptive?.(task.id, {
+                  effectiveConnections: 1,
+                  message: "服务器忽略 Range，已切换单连接",
+                });
+                collapseRequested = true;
+                internalAbort.abort();
+                throw new Error(
+                  `[RangeEngine] server ignored Range status=200 collapse taskId=${task.id}`,
+                );
+              }
             }
             if (response.status !== 206 && response.status !== 200) {
               await response.body?.cancel().catch(() => undefined);
@@ -719,7 +807,7 @@ export class RangeEngine {
             }
             await readBodyToPosition(
               response,
-              handle,
+              fh,
               start,
               (delta) => {
                 segment.done += delta;
@@ -739,7 +827,7 @@ export class RangeEngine {
                 );
                 void persist();
               },
-              abort.signal,
+              runSignal(),
               async (bytes: number) => {
                 if (taskGovernor.getLimit() > 0) await taskGovernor.consume(bytes);
                 await this.speedGovernor.consume(bytes);
@@ -747,7 +835,7 @@ export class RangeEngine {
             );
             const reqGap = Math.max(0, options.requestGapMs ?? 0);
             if (reqGap > 0) {
-              await new Promise((r) => setTimeout(r, reqGap));
+              await sleepInterruptible(reqGap);
             }
           }
         } finally {
@@ -758,14 +846,15 @@ export class RangeEngine {
       const runNext = async (): Promise<void> => {
         for (;;) {
           if (abort.signal.aborted) throw new Error("aborted");
+          if (internalAbort.signal.aborted) return;
           if (activeSegments.size >= live.connections) {
-            await new Promise((r) => setTimeout(r, 80));
+            await sleepInterruptible(80);
             continue;
           }
           const segment = claimWork();
           if (!segment) {
             if (activeSegments.size > 0) {
-              await new Promise((r) => setTimeout(r, 80));
+              await sleepInterruptible(80);
               continue;
             }
             return;
@@ -774,50 +863,82 @@ export class RangeEngine {
             await downloadSegment(segment);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
+            if (abort.signal.aborted) throw new Error("aborted");
             if (/rate-limit cooldown exhausted/.test(message)) throw error;
             if (/ignored Range.*collapse/i.test(message)) {
-              // Put remaining work back as a single full-range stream.
-              segments.length = 0;
-              const single: SegmentProgress = {
-                start: 0,
-                end: totalLength > 0 ? totalLength : probe.size,
-                done: 0,
-              };
-              segments.push(single);
-              queue.length = 0;
-              queue.push(single);
-              try {
-                await handle.truncate(0);
-              } catch {
-                /* ignore */
-              }
-              live.connections = 1;
-              await downloadSegment(single);
+              collapseRequested = true;
+              internalAbort.abort();
               return;
             }
+            if (internalAbort.signal.aborted) return;
             throw error;
           }
         }
       };
+
       const stagger = Math.max(0, options.workerStaggerMs ?? 0);
       const workers: Promise<void>[] = [];
+      let firstError: unknown = null;
       for (let index = 0; index < workerCount; index += 1) {
         const delayMs = stagger * index;
         workers.push(
           (async () => {
-            if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
-            await runNext();
+            if (delayMs > 0) await sleepInterruptible(delayMs);
+            try {
+              await runNext();
+            } catch (error) {
+              if (!firstError) {
+                firstError = error;
+                if (!abort.signal.aborted) internalAbort.abort();
+              }
+            }
           })(),
         );
       }
       await Promise.all(workers);
-      await handle.close();
+      if (abort.signal.aborted) throw new Error("aborted");
 
-      if (abort.signal.aborted) {
-        await persist(true);
-        callbacks.onStatus(task.id, "paused");
-        return;
+      if (collapseRequested) {
+        if (collapseSwitches >= 1) {
+          throw new Error(
+            `[RangeEngine] server ignored Range status=200 collapse taskId=${task.id}`,
+          );
+        }
+        collapseSwitches += 1;
+        // Server ignored Range: restart exactly once as a single full-file stream.
+        const single: SegmentProgress = { start: 0, end: expectedSize, done: 0 };
+        segments.length = 0;
+        segments.push(single);
+        queue.length = 0;
+        queue.push(single);
+        activeSegments.clear();
+        await fh.truncate(0).catch(() => undefined);
+        live.connections = 1;
+        collapseRequested = false;
+        internalAbort = new AbortController();
+        let singleError: unknown = null;
+        try {
+          await runNext();
+        } catch (error) {
+          singleError = error;
+        }
+        if (abort.signal.aborted) throw new Error("aborted");
+        if (
+          collapseRequested ||
+          (singleError instanceof Error && /ignored Range.*collapse/i.test(singleError.message))
+        ) {
+          throw new Error(
+            `[RangeEngine] server ignored Range status=200 collapse taskId=${task.id}`,
+          );
+        }
+        if (singleError) {
+          throw singleError instanceof Error ? singleError : new Error(String(singleError));
+        }
+      } else if (firstError) {
+        throw firstError instanceof Error ? firstError : new Error(String(firstError));
       }
+
+      if (abort.signal.aborted) throw new Error("aborted");
 
       const done = sumDone(segments);
       if (totalLength > 0 && done < totalLength) {
@@ -828,6 +949,8 @@ export class RangeEngine {
       }
 
       callbacks.onStatus(task.id, "merging");
+      await fh.close();
+      handle = null;
       await fsp.rm(resolvedPath, { force: true });
       await fsp.rename(partPath, resolvedPath);
       await fsp.rm(sidecarPathFor(options.sidecarDir, task.id), { force: true });
@@ -840,13 +963,25 @@ export class RangeEngine {
       callbacks.onStatus(task.id, "completed");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      try {
+        await persistFn?.(true);
+      } catch {
+        /* ignore */
+      }
+      if (handle) {
+        await handle.close().catch(() => undefined);
+        handle = null;
+      }
       if (message === "aborted" || abort.signal.aborted) {
         callbacks.onStatus(task.id, "paused");
       } else {
         callbacks.onStatus(task.id, "failed", message);
       }
     } finally {
+      if (handle) await handle.close().catch(() => undefined);
       this.active.delete(task.id);
+      const gov = this.taskSpeedGovernors.get(task.id);
+      if (gov && gov.getLimit() === 0) this.taskSpeedGovernors.delete(task.id);
     }
   }
 }

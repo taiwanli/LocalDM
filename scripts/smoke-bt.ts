@@ -49,10 +49,14 @@ async function main(): Promise<void> {
     daemonArgs.some((a) => a.startsWith('--dht-file-path=')),
     'dht path',
   );
+  const daemonTracker = daemonArgs.find((a) => a.startsWith('--bt-tracker='));
   assert(
-    daemonArgs.some((a) => a === '--bt-tracker=http://custom.example/announce'),
-    'custom tracker in daemon',
+    !!daemonTracker &&
+      daemonTracker.includes('http://custom.example/announce') &&
+      daemonTracker.includes(','),
+    'custom tracker merged into a single comma-joined --bt-tracker arg',
   );
+  assert(daemonArgs.includes('--rpc-allow-origin-all=false'), 'rpc origin restricted');
   assert(!daemonArgs.some((a) => a.startsWith('--split=')), 'no HTTP split on daemon');
   assert(DEFAULT_METADATA_TIMEOUT_MS === 180_000, 'default metadata timeout');
 
@@ -70,7 +74,8 @@ async function main(): Promise<void> {
   assert(taskOpts['bt-max-peers'] === '128', 'rpc bt-max-peers');
   assert(taskOpts['bt-save-metadata'] === 'true', 'rpc save metadata');
   assert(!!taskOpts['bt-tracker']?.includes('opentrackr'), 'rpc trackers');
-  assert(taskOpts['max-overall-download-limit'] === String(1024 * 1024), 'rpc rate limit');
+  assert(taskOpts['max-download-limit'] === String(1024 * 1024), 'rpc per-task rate limit');
+  assert(!('max-overall-download-limit' in taskOpts), 'rpc limit must not be global');
   assert(!('split' in taskOpts), 'no split key on BT options');
 
   // CLI fallback args still valid for magnet without HTTP split
@@ -107,6 +112,26 @@ async function main(): Promise<void> {
   const task = await runner.addFromCapture({ kind: 'direct', url: magnet });
   assert(task.mediaKind === 'magnet', `mediaKind magnet got=${task.mediaKind}`);
   assert(task.category === 'torrent', `category torrent got=${task.category}`);
+
+  // Missing aria2c binary must fail the task cleanly, never crash the process via an
+  // unhandled spawn 'error' event.
+  const missingCli = new TaskRunner({
+    userDataDir: path.join(process.cwd(), 'scripts', '.tmp-bt', 'userdata-missing'),
+    downloadDir: path.join(process.cwd(), 'scripts', '.tmp-bt', 'downloads-missing'),
+    maxConnections: 4,
+    minSegmentBytes: 256 * 1024,
+    maxConcurrentTasks: 1,
+    enableBt: true,
+    aria2cPath: path.join(process.cwd(), 'scripts', '.tmp-bt', 'no-such-aria2c.exe'),
+  });
+  const missingTask = await missingCli.addFromCapture({ kind: 'direct', url: magnet });
+  await new Promise((r) => setTimeout(r, 500));
+  const missingState = missingCli.get(missingTask.id);
+  assert(
+    missingState?.status === 'failed' && /aria2c/.test(missingState.error || ''),
+    `missing aria2c fails cleanly got=${missingState?.status} ${missingState?.error}`,
+  );
+  await missingCli.cancel(missingTask.id).catch(() => undefined);
 
   const disabled = new TaskRunner({
     userDataDir: path.join(process.cwd(), 'scripts', '.tmp-bt', 'userdata-off'),

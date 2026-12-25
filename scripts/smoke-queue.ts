@@ -1,5 +1,6 @@
 import { clampRunnerSettings, TaskRunner } from '../electron/engine/taskRunner';
 import { startRangeServer, ensurePayload } from './local-test-server';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
@@ -28,6 +29,7 @@ async function main(): Promise<void> {
 
   const payload = ensurePayload();
   const server = await startRangeServer(payload, 18766);
+  try {
   const urlBase = 'http://127.0.0.1:18766/file';
   const workDir = path.join(process.cwd(), 'scripts', '.tmp-queue');
   await fsp.rm(workDir, { recursive: true, force: true });
@@ -77,18 +79,24 @@ async function main(): Promise<void> {
   await runner2.resumeAll();
   await waitFor(() => runner2.get(c1.id)?.status === 'completed', 20000, 'c1 complete');
   await waitFor(() => runner2.get(c2.id)?.status === 'completed', 20000, 'c2 complete');
+  const c1Final = runner2.get(c1.id)!;
+  const c2Final = runner2.get(c2.id)!;
+  assert(c1Final.savePath !== c2Final.savePath, `concurrent tasks shared savePath ${c1Final.savePath}`);
+  assert(fs.existsSync(c1Final.savePath) && fs.existsSync(c2Final.savePath), 'both concurrent outputs exist');
   const cleared = await runner2.clearFinished();
   assert(cleared >= 2, `clearFinished removed finished tasks, got ${cleared}`);
   assert(runner2.list().length === 0, 'list empty after clearFinished');
 
-  server.close();
   console.log('smoke-queue: OK');
   console.log('  clamp settings ok');
   console.log('  concurrency=1 queue promotion ok');
   console.log('  pauseAll/resumeAll/clearFinished ok');
+  } finally {
+    server.close();
+  }
 }
 
 main().catch((error) => {
   console.error(error);
-  process.exitCode = 1;
+  process.exit(1);
 });

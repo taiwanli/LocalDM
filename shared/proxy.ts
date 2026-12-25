@@ -67,3 +67,60 @@ export function effectiveHttpProxy(settings: Partial<AppSettings>): string {
   });
   return structured || String(settings.httpProxy || '').trim();
 }
+
+/** Split the per-domain bypass setting into clean lowercase patterns. */
+export function parseBypassDomains(raw: unknown): string[] {
+  return String(raw ?? '')
+    .split(/[\s,;，；]+/)
+    .map((item) => item.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
+    .filter(Boolean);
+}
+
+/** Match hostname against bypass patterns: example.com, .example.com, *.example.com, localhost. */
+export function hostMatchesBypass(hostname: string, patterns: string[]): boolean {
+  const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  for (const raw of patterns) {
+    const pattern = raw.toLowerCase().replace(/^\*\./, '.').replace(/^\.+/, '');
+    if (!pattern) continue;
+    if (pattern === '*') return true;
+    if (host === pattern || host.endsWith(`.${pattern}`)) return true;
+  }
+  return false;
+}
+
+/** True when the target URL should connect directly instead of through the configured proxy. */
+export function shouldBypassProxy(url: string, bypassRaw: unknown): boolean {
+  const patterns = parseBypassDomains(bypassRaw);
+  if (patterns.length === 0) return false;
+  try {
+    const parsed = new URL(url);
+    return hostMatchesBypass(parsed.hostname, patterns);
+  } catch {
+    return false;
+  }
+}
+
+/** Effective proxy for a single URL: empty string means connect directly. */
+export function proxyForUrl(url: string, proxyUrl: string, bypassRaw: unknown): string {
+  const proxy = String(proxyUrl || '').trim();
+  if (!proxy) return '';
+  if (shouldBypassProxy(url, bypassRaw)) return '';
+  return proxy;
+}
+
+/** Chromium proxyBypassRules string: keep existing loopback override plus per-domain bypass. */
+export function buildProxyBypassRules(bypassRaw: unknown): string {
+  const patterns = parseBypassDomains(bypassRaw);
+  const rules = ['<-loopback>'];
+  for (const pattern of patterns) {
+    if (pattern === '*') {
+      rules.push('*');
+    } else if (pattern.includes('*')) {
+      rules.push(pattern);
+    } else {
+      rules.push(pattern, `*.${pattern}`);
+    }
+  }
+  return rules.join(';');
+}

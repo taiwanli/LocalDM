@@ -3,7 +3,20 @@ import path from 'node:path';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import type { CapturePayload, DownloadTask, MediaQuality, TaskStatus } from '../../shared/types';
+import type {
+  CapturePayload,
+  DownloadTask,
+  MediaAudioFormat,
+  MediaQuality,
+  TaskPriority,
+  TaskStatus,
+} from '../../shared/types';
+import { isMediaAudioFormat, isYtDlpUrl, normalizeDownloadUrl } from '../../shared/media';
+import { normalizeTaskPriority } from '../../shared/types';
+import { computeNextOccurrence, isValidRecurrenceRule, parseHHMM, resolveMissedRecurrence } from '../../shared/schedule';
+import { proxyForUrl } from '../../shared/proxy';
+import { prepareImportedTask } from '../../shared/taskTransfer';
+import { HashIndex } from './hashIndex';
 import {
   applyContentTypeExtension,
   categoryFromFilename,
@@ -15,7 +28,7 @@ import {
   sanitizeFilename,
   uniqueFilename,
 } from '../../shared/url';
-import { RangeEngine } from './rangeEngine';
+import { RangeEngine, sidecarPathFor } from './rangeEngine';
 import {
   MediaEngine,
   defaultFfmpegPath,
@@ -26,8 +39,14 @@ import {
 import { TorrentEngine, defaultAria2cPath } from './torrentEngine';
 import { HlsEngine, isHlsUrl } from './hlsEngine';
 import { loadTasksState, normalizeTasksForRestore, saveTasksState } from './taskPersistence';
-import { logError, logTask } from '../logger';
-import { isYtDlpUrl, normalizeDownloadUrl } from '../../shared/media';
+import {
+  moveEntryToDir,
+  normalizeSha256,
+  sha256Directory,
+  sha256File,
+} from './postComplete';
+import { isRetryableError, retryDelayForAttempt } from '../../shared/retryPolicy';
+import { deleteTaskLog, logError, logTask } from '../logger';
 import { downloadModePreset, resolveDownloadMode } from '../../shared/downloadMode';
 import type { DownloadMode } from '../../shared/types';
 
@@ -42,7 +61,13 @@ export interface TaskRunnerDeps {
   ytdlpPath?: string;
   ffmpegPath?: string;
   defaultMediaQuality?: MediaQuality;
+  /** Global yt-dlp extra options. */
+  mediaSubtitles?: boolean;
+  mediaThumbnail?: boolean;
+  mediaAudioFormat?: MediaAudioFormat;
   httpProxy?: string;
+  /** Hosts that bypass httpProxy (see shared/proxy.ts). */
+  proxyBypassDomains?: string;
   maxRetryCount?: number;
   retryDelayMs?: number;
   maxConnectionsPerServer?: number;
@@ -59,6 +84,9 @@ export interface TaskRunnerDeps {
   askVideoQuality?: boolean;
   useNativeHls?: boolean;
   downloadMode?: DownloadMode;
+  /** Move finished files into archiveDir (single-file tasks only). */
+  archiveOnComplete?: boolean;
+  archiveDir?: string;
   onTaskStatusSettled?: (task: DownloadTask, previousStatus: TaskStatus | undefined) => void;
 }
 
@@ -104,7 +132,15 @@ export class TaskRunner extends EventEmitter {
   private readonly starting = new Set<string>();
   private readonly pendingRetries = new Set<string>();
   private readonly cancelling = new Set<string>();
+  private readonly pauseRequests = new Set<string>();
+  /** Tasks whose post-completion work (checksum/archive) has already been kicked off. */
+  private readonly finalizing = new Set<string>();
   private readonly recentCaptures = new Map<string, number>();
+  /** Wake-up timers for queued tasks with a future scheduledAt. */
+  private readonly scheduleTimers = new Map<string, NodeJS.Timeout>();
+  /** Lower-cased absolute savePath -> owning taskId, prevents concurrent tasks sharing a .part path. */
+  private readonly pathReservations = new Map<string, string>();
+  private readonly hashIndex: HashIndex;
   private persistTimer: NodeJS.Timeout | null = null;
 
   constructor(private deps: TaskRunnerDeps) {
@@ -141,18 +177,53 @@ export class TaskRunner extends EventEmitter {
       ...this.deps,
       adaptiveDegrade: deps.adaptiveDegrade !== false,
     };
+    this.hashIndex = new HashIndex(path.join(deps.userDataDir, 'hash-index.json'));
     this.hydrateFromDisk();
   }
 
   private hydrateFromDisk(): void {
     const loaded = normalizeTasksForRestore(loadTasksState(this.deps.userDataDir));
+    let adjusted = false;
     for (const task of loaded) {
+      if (task.status === 'queued' && task.repeatRule && task.repeatRule !== 'none') {
+        const resolved = resolveMissedRecurrence(task, new Date());
+        if (resolved !== (task.scheduledAt ?? null)) {
+          task.scheduledAt = resolved ?? undefined;
+          adjusted = true;
+        }
+      }
       this.tasks.set(task.id, task);
+      if (task.status !== 'completed' && task.status !== 'failed' && task.status !== 'cancelled') {
+        const key = this.pathKey(task.savePath);
+        if (!this.pathReservations.has(key)) this.pathReservations.set(key, task.id);
+      }
     }
+    if (adjusted) this.persistSoon();
     if (loaded.length) {
       // Delay promote so IPC/window listeners can attach in main process.
       setTimeout(() => this.promoteQueue(), 0);
     }
+  }
+
+  /** Persistent SHA-256 index of finished files (dedupe hints / cleanup). */
+  getHashIndex(): HashIndex {
+    return this.hashIndex;
+  }
+
+  /** Record one finished file in the hash index and return earlier same-hash tasks. */
+  private recordFinishedHash(task: DownloadTask, sha256: string, size: number): void {
+    const matches = this.hashIndex.findByHash(sha256, task.id);
+    this.hashIndex.record({
+      sha256,
+      taskId: task.id,
+      filename: task.filename,
+      path: task.savePath,
+      size,
+    });
+    this.patch(task.id, {
+      duplicateOfTaskId: matches[0]?.taskId,
+      duplicateCount: matches.length > 0 ? matches.length : undefined,
+    });
   }
 
   private persistSoon(): void {
@@ -182,8 +253,14 @@ export class TaskRunner extends EventEmitter {
   }
 
   updateDeps(partial: Partial<TaskRunnerDeps>): void {
-    const clamped = clampRunnerSettings(partial);
-    this.deps = { ...this.deps, ...partial, ...clamped };
+    // Merge first, then clamp — clamping a partial object would reset omitted fields to defaults.
+    const merged = { ...this.deps, ...partial };
+    const clamped = clampRunnerSettings({
+      maxConnections: merged.maxConnections,
+      minSegmentBytes: merged.minSegmentBytes,
+      maxConcurrentTasks: merged.maxConcurrentTasks,
+    });
+    this.deps = { ...merged, ...clamped };
     if (partial.adaptiveDegrade !== undefined) {
       this.deps.adaptiveDegrade = partial.adaptiveDegrade !== false;
     }
@@ -256,12 +333,48 @@ export class TaskRunner extends EventEmitter {
     >;
   }
 
+  /** Probe playlist/collection entries without downloading. */
+  async probePlaylist(pageUrl: string) {
+    return this.mediaEngine.probePlaylist(pageUrl);
+  }
+
   list(): DownloadTask[] {
     return [...this.tasks.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   get(taskId: string): DownloadTask | undefined {
     return this.tasks.get(taskId);
+  }
+
+  private pathKey(candidate: string): string {
+    const resolved = path.resolve(candidate);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  private isPathTakenByOther(candidatePath: string, taskId: string): boolean {
+    if (fs.existsSync(candidatePath) || fs.existsSync(`${candidatePath}.part`)) return true;
+    const owner = this.pathReservations.get(this.pathKey(candidatePath));
+    return !!owner && owner !== taskId;
+  }
+
+  private releasePathReservations(taskId: string): void {
+    for (const [key, owner] of this.pathReservations) {
+      if (owner === taskId) this.pathReservations.delete(key);
+    }
+  }
+
+  private reservePath(taskId: string, savePath: string): void {
+    this.releasePathReservations(taskId);
+    this.pathReservations.set(this.pathKey(savePath), taskId);
+  }
+
+  /** Atomically choose a unique destination and reserve it for this task. */
+  private claimSavePath(taskId: string, saveDir: string, proposedName: string): string {
+    const name = uniqueFilename(saveDir, proposedName, (candidate) =>
+      this.isPathTakenByOther(candidate, taskId),
+    );
+    this.reservePath(taskId, path.join(saveDir, name));
+    return name;
   }
 
   private upsert(task: DownloadTask): DownloadTask {
@@ -320,6 +433,8 @@ export class TaskRunner extends EventEmitter {
       requestGapMs: preset.requestGapMs,
       probeCooldownMs: preset.probeCooldownMs,
       probeMaxRounds: preset.probeMaxRounds,
+      claimSavePath: (taskId: string, saveDir: string, proposedName: string) =>
+        this.claimSavePath(taskId, saveDir, proposedName),
     };
   }
 
@@ -340,13 +455,60 @@ export class TaskRunner extends EventEmitter {
     this.deps = { ...this.deps, downloadMode: resolveDownloadMode(mode) };
   }
 
+  private isScheduledForFuture(task: DownloadTask, now = Date.now()): boolean {
+    if (!task.scheduledAt) return false;
+    const at = Date.parse(task.scheduledAt);
+    return Number.isFinite(at) && at > now;
+  }
+
+  private clearScheduleTimer(taskId: string): void {
+    const timer = this.scheduleTimers.get(taskId);
+    if (timer) {
+      clearTimeout(timer);
+      this.scheduleTimers.delete(taskId);
+    }
+  }
+
+  private armScheduleTimer(task: DownloadTask): void {
+    if (this.scheduleTimers.has(task.id) || !task.scheduledAt) return;
+    const at = Date.parse(task.scheduledAt);
+    if (!Number.isFinite(at) || at <= Date.now()) return;
+    // setTimeout caps at ~24.8 days; longer waits re-arm when the timer fires.
+    const delay = Math.min(at - Date.now() + 50, 2 ** 31 - 1);
+    const timer = setTimeout(() => {
+      this.scheduleTimers.delete(task.id);
+      const current = this.tasks.get(task.id);
+      if (!current) return;
+      if (this.isScheduledForFuture(current)) {
+        this.armScheduleTimer(current);
+        return;
+      }
+      this.promoteQueue();
+    }, delay);
+    timer.unref?.();
+    this.scheduleTimers.set(task.id, timer);
+  }
+
   private promoteQueue(): void {
     const slots = this.maxConcurrentSlots() - this.activeCount();
     if (slots <= 0) return;
+    // Higher priority first (0 = high), then FIFO by creation time.
     const queued = [...this.tasks.values()]
       .filter((task) => task.status === 'queued')
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    for (const task of queued.slice(0, slots)) {
+      .sort(
+        (a, b) =>
+          normalizeTaskPriority(a.priority) - normalizeTaskPriority(b.priority) ||
+          a.createdAt.localeCompare(b.createdAt),
+      );
+    let started = 0;
+    for (const task of queued) {
+      if (this.isScheduledForFuture(task)) {
+        this.armScheduleTimer(task);
+        continue;
+      }
+      if (started >= slots) break;
+      started += 1;
+      this.clearScheduleTimer(task.id);
       void this.beginEngine(task.id, task.doneBytes > 0 ? 'resume' : 'start').catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         this.handleFailure(task.id, message);
@@ -361,14 +523,15 @@ export class TaskRunner extends EventEmitter {
     if (this.pendingRetries.has(taskId)) return;
     const maxRetry = Math.max(0, Math.floor(this.deps.maxRetryCount ?? 0));
     const attempts = task.retryCount ?? 0;
-    if (maxRetry <= 0 || attempts >= maxRetry) {
+    // Fail fast on errors that can never succeed on retry (disk full, missing tool, HTTP 404…).
+    if (maxRetry <= 0 || attempts >= maxRetry || !isRetryableError(error)) {
       this.patch(taskId, { status: 'failed', error, speedBps: 0, etaSeconds: null });
       this.persistNow();
       this.promoteQueue();
       return;
     }
     const nextAttempt = attempts + 1;
-    const delay = Math.max(0, Math.floor(this.deps.retryDelayMs ?? 3000));
+    const delay = retryDelayForAttempt(this.deps.retryDelayMs ?? 3000, nextAttempt);
     this.patch(taskId, {
       status: 'failed',
       error: error
@@ -397,57 +560,233 @@ export class TaskRunner extends EventEmitter {
     } catch {
       /* ignore */
     }
+    this.releasePathReservations(taskId);
     this.scheduleRetry(taskId, error);
   }
 
   private settleAndPromote(taskId: string, status: DownloadTask['status'], error?: string): void {
-    const previous = this.tasks.get(taskId)?.status;
+    const current = this.tasks.get(taskId);
+    if (!current) return;
+    const previous = current.status;
     if (this.cancelling.has(taskId)) {
       if (status === 'paused' || status === 'failed' || status === 'completed') {
         this.pendingRetries.delete(taskId);
         this.cancelling.delete(taskId);
+        this.pauseRequests.delete(taskId);
         this.patch(taskId, {
           status: 'cancelled',
           error: undefined,
           speedBps: 0,
           etaSeconds: null,
         });
+        this.releasePathReservations(taskId);
         this.persistNow();
         this.promoteQueue();
-        return;
       }
+      // Any other status while a cancel is in flight is stale chatter — ignore it.
+      return;
     }
+    // A cancelled task must never be resurrected by late engine callbacks.
+    if (current.status === 'cancelled') return;
+    if (status === 'paused') this.pauseRequests.delete(taskId);
     if (status === 'failed') {
-      const current = this.tasks.get(taskId);
-      if (current?.status === 'cancelled') return;
       this.handleFailure(taskId, error);
       return;
     }
     this.patch(taskId, {
       status,
       error,
-      retryCount: status === 'completed' ? 0 : this.tasks.get(taskId)?.retryCount ?? 0,
-      speedBps: status === 'downloading' ? (this.tasks.get(taskId)?.speedBps ?? 0) : 0,
+      retryCount: status === 'completed' ? 0 : current.retryCount ?? 0,
+      speedBps: status === 'downloading' ? (current.speedBps ?? 0) : 0,
     });
-    if (status === 'completed' || status === 'cancelled') this.persistNow();
+    if (status === 'completed' || status === 'cancelled') {
+      this.releasePathReservations(taskId);
+      this.persistNow();
+    }
     const settled = status === 'completed' || status === 'cancelled' || status === 'paused';
     if (settled) {
-      const task = this.tasks.get(taskId);
-      if (task && this.deps.onTaskStatusSettled) {
-        try {
-          this.deps.onTaskStatusSettled(task, previous);
-        } catch (hookError) {
-          const message = hookError instanceof Error ? hookError.message : String(hookError);
-          console.error(`[TaskRunner] onTaskStatusSettled failed id=${taskId}: ${message}`);
-        }
+      if (status === 'completed') {
+        // Checksum + optional archive move run before the settle hook so notifications and
+        // "open folder" actions see the final path and verification result.
+        void this.finalizeCompletedTask(taskId, previous);
+      } else {
+        this.emitSettledHook(taskId, previous);
       }
       this.promoteQueue();
+    }
+  }
+
+  private emitSettledHook(taskId: string, previous: TaskStatus | undefined): void {
+    const task = this.tasks.get(taskId);
+    if (!task || !this.deps.onTaskStatusSettled) return;
+    try {
+      this.deps.onTaskStatusSettled(task, previous);
+    } catch (hookError) {
+      const message = hookError instanceof Error ? hookError.message : String(hookError);
+      console.error(`[TaskRunner] onTaskStatusSettled failed id=${taskId}: ${message}`);
+    }
+  }
+
+  /** Post-completion pipeline: SHA-256, optional archive move, then the settle hook. */
+  private async finalizeCompletedTask(taskId: string, previous: TaskStatus | undefined): Promise<void> {
+    if (this.finalizing.has(taskId)) return;
+    this.finalizing.add(taskId);
+    try {
+      let task = this.tasks.get(taskId);
+      if (!task || task.status !== 'completed') return;
+      const originalDir = path.dirname(task.savePath);
+      let computedHash: string | null = null;
+      let computedSize = 0;
+      const expected = normalizeSha256(task.expectedSha256);
+      let stat: fs.Stats | null = null;
+      try {
+        stat = await fsp.stat(task.savePath);
+      } catch {
+        stat = null;
+      }
+      if (this.tasks.get(taskId)?.status !== 'completed') return;
+
+      if (stat && stat.isFile()) {
+        if (expected) this.patch(taskId, { checksumStatus: 'pending' });
+        try {
+          const hash = await sha256File(task.savePath);
+          const current = this.tasks.get(taskId);
+          if (!current || current.status !== 'completed') return;
+          let checksumStatus: DownloadTask['checksumStatus'];
+          if (expected) {
+            checksumStatus = hash === expected ? 'passed' : 'mismatch';
+            if (checksumStatus === 'mismatch') {
+              try {
+                logTask(taskId, 'checksum mismatch', `expected=${expected}`, `actual=${hash}`);
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+          task = this.patch(taskId, { sha256: hash, checksumStatus, checksumFiles: undefined })!;
+          computedHash = hash;
+          computedSize = stat.size;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          try {
+            logError('checksum failed', taskId, message);
+          } catch {
+            /* ignore */
+          }
+          task = this.patch(taskId, { checksumStatus: expected ? 'error' : undefined })!;
+        }
+      } else if (stat && stat.isDirectory()) {
+        // Directory tasks (multi-file output): write checksums.txt and compare its hash.
+        if (expected) this.patch(taskId, { checksumStatus: 'pending' });
+        try {
+          const result = await sha256Directory(task.savePath);
+          const current = this.tasks.get(taskId);
+          if (!current || current.status !== 'completed') return;
+          const checksumStatus: DownloadTask['checksumStatus'] = expected
+            ? result.manifestSha256 === expected
+              ? 'passed'
+              : 'mismatch'
+            : undefined;
+          task = this.patch(taskId, {
+            sha256: result.manifestSha256,
+            checksumStatus,
+            checksumFiles: result.fileCount,
+          })!;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          try {
+            logError('directory checksum failed', taskId, message);
+          } catch {
+            /* ignore */
+          }
+          task = this.patch(taskId, { checksumStatus: expected ? 'error' : undefined })!;
+        }
+      }
+
+      const archiveDir = String(this.deps.archiveDir || '').trim();
+      if (this.deps.archiveOnComplete && archiveDir) {
+        try {
+          const movedTo = await moveEntryToDir(task.savePath, archiveDir, task.filename);
+          if (movedTo !== task.savePath) {
+            task = this.patch(taskId, {
+              savePath: movedTo,
+              filename: path.basename(movedTo),
+            })!;
+            try {
+              logTask(taskId, 'archived', movedTo);
+            } catch {
+              /* ignore */
+            }
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          try {
+            logError('archive failed', taskId, message);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      // Duplicate-content index (final path after optional archive move).
+      let latest = this.tasks.get(taskId) || task;
+      if (computedHash && latest) {
+        this.recordFinishedHash(latest, computedHash, computedSize);
+        latest = this.tasks.get(taskId) || latest;
+      }
+      // Recurring schedule: enqueue the next occurrence as a fresh task.
+      if (latest?.repeatRule && latest.repeatRule !== 'none') {
+        const next = computeNextOccurrence(
+          latest.repeatRule,
+          latest.repeatTime,
+          latest.repeatWeekday,
+          new Date(),
+        );
+        if (next) {
+          try {
+            await this.addFromCapture(
+              {
+                kind: latest.mediaKind,
+                url: latest.url,
+                pageUrl: latest.pageUrl,
+                title: latest.title,
+                category: latest.category,
+                headers: latest.headers,
+                priority: latest.priority,
+                expectedSha256: latest.expectedSha256,
+                saveDir: originalDir,
+                mediaQuality: latest.mediaQuality,
+                scheduledAt: next.toISOString(),
+                repeatRule: latest.repeatRule,
+                repeatWeekday: latest.repeatWeekday,
+                repeatTime: latest.repeatTime,
+                repeatCatchUp: latest.repeatCatchUp,
+                mediaSubtitles: latest.mediaSubtitles,
+                mediaThumbnail: latest.mediaThumbnail,
+                mediaAudioFormat: latest.mediaAudioFormat,
+              },
+              { skipDedupe: true },
+            );
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            try {
+              logError('recurring spawn failed', taskId, message);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      }
+      this.persistNow();
+      this.emitSettledHook(taskId, previous);
+    } finally {
+      this.finalizing.delete(taskId);
     }
   }
 
   private async beginNativeHls(task: DownloadTask): Promise<void> {
     const saveDir = path.dirname(task.savePath);
     await fsp.mkdir(saveDir, { recursive: true });
+    if (this.pauseRequests.has(task.id) || this.cancelling.has(task.id)) return;
     const appRoot = this.deps.appRoot || process.cwd();
     const ffmpeg = defaultFfmpegPath(appRoot, this.deps.ffmpegPath);
     const taskRef = task;
@@ -465,7 +804,7 @@ export class TaskRunner extends EventEmitter {
           maxHeight,
           maxConnections: this.deps.maxConnectionsPerServer || this.deps.maxConnections,
           ffmpegPath: fs.existsSync(ffmpeg) ? ffmpeg : '',
-          proxy: this.deps.httpProxy,
+          proxy: proxyForUrl(task.url, this.deps.httpProxy || '', this.deps.proxyBypassDomains),
         },
         {
           onProgress: (p) => {
@@ -492,7 +831,7 @@ export class TaskRunner extends EventEmitter {
                       : status === 'failed'
                         ? 'failed'
                         : 'paused';
-            this.settleAndPromote(taskRef.id, mapped, error);
+            this.handleEngineStatus(taskRef.id, mapped, error);
           },
           onOutputFile: (filePath) => {
             this.patch(taskRef.id, {
@@ -505,13 +844,14 @@ export class TaskRunner extends EventEmitter {
     } catch (error) {
       // onStatus already settles failure/retry; avoid double-scheduling.
       const current = this.tasks.get(taskRef.id);
-      if (!current || current.status === 'failed' || current.status === 'paused') return;
+      if (!current || current.status === 'failed' || current.status === 'paused' || current.status === 'cancelled') return;
       throw error;
     }
   }
 
   private async beginMedia(task: DownloadTask): Promise<void> {
     const saveDir = path.dirname(task.savePath);
+    if (this.pauseRequests.has(task.id) || this.cancelling.has(task.id)) return;
     const taskRef = task;
     const quality = task.mediaQuality || this.deps.defaultMediaQuality || 'best';
     const limitRateBps = effectiveMediaLimitBps(task.speedLimitBps, this.deps.globalSpeedLimitBps);
@@ -524,10 +864,13 @@ export class TaskRunner extends EventEmitter {
           quality,
           limitRateBps,
           headers: task.headers,
-          proxy: this.deps.httpProxy,
+          proxy: proxyForUrl(task.url, this.deps.httpProxy || '', this.deps.proxyBypassDomains),
           cookieBrowser: this.deps.cookieBrowser,
           cookieFile: this.deps.cookieFile,
           outputTemplate: path.join(saveDir, '%(title).200B [%(id)s].%(ext)s'),
+          subtitles: task.mediaSubtitles ?? this.deps.mediaSubtitles ?? false,
+          thumbnail: task.mediaThumbnail ?? this.deps.mediaThumbnail ?? false,
+          audioFormat: task.mediaAudioFormat ?? this.deps.mediaAudioFormat ?? '',
         },
         {
           onProgress: (progress) => {
@@ -555,14 +898,7 @@ export class TaskRunner extends EventEmitter {
                       : status === 'failed'
                         ? 'failed'
                         : 'paused';
-            if (status === 'completed') {
-              const current = this.tasks.get(taskRef.id);
-              if (current) {
-                this.settleAndPromote(taskRef.id, 'completed');
-              }
-              return;
-            }
-            this.settleAndPromote(taskRef.id, mapped, error);
+            this.handleEngineStatus(taskRef.id, mapped, error);
           },
           onOutputFile: (filePath) => {
             this.patch(taskRef.id, {
@@ -574,7 +910,7 @@ export class TaskRunner extends EventEmitter {
       );
     } catch (error) {
       const current = this.tasks.get(taskRef.id);
-      if (!current || current.status === 'failed' || current.status === 'paused') return;
+      if (!current || current.status === 'failed' || current.status === 'paused' || current.status === 'cancelled') return;
       throw error;
     }
   }
@@ -592,6 +928,7 @@ export class TaskRunner extends EventEmitter {
     }
     const saveDir = path.join(this.deps.downloadDir, task.category || 'torrent');
     await fsp.mkdir(saveDir, { recursive: true });
+    if (this.pauseRequests.has(task.id) || this.cancelling.has(task.id)) return;
     const limitBps = effectiveMediaLimitBps(task.speedLimitBps, this.deps.globalSpeedLimitBps);
     const taskRef = task;
     let source = task.url;
@@ -608,6 +945,7 @@ export class TaskRunner extends EventEmitter {
         status: 'queued',
       };
       let metaError: string | null = null;
+      let actualMetaPath = metaPath;
       // RangeEngine resolves even when download fails — check status + file.
       await this.engine.start(
         metaTask,
@@ -618,13 +956,17 @@ export class TaskRunner extends EventEmitter {
               metaError = error || '[TaskRunner] torrent meta download failed';
             }
           },
+          onPathResolved: (_id, resolvedPath) => {
+            actualMetaPath = resolvedPath;
+          },
         },
         this.engineOptions(task),
       );
-      if (metaError || !fs.existsSync(metaPath)) {
-        throw new Error(metaError || `[TaskRunner] torrent metadata missing path=${metaPath}`);
+      if (this.pauseRequests.has(task.id) || this.cancelling.has(task.id)) return;
+      if (metaError || !fs.existsSync(actualMetaPath)) {
+        throw new Error(metaError || `[TaskRunner] torrent metadata missing path=${actualMetaPath}`);
       }
-      source = metaPath;
+      source = actualMetaPath;
     }
     try {
       await this.torrentEngine.download(
@@ -667,10 +1009,10 @@ export class TaskRunner extends EventEmitter {
                       : 'paused';
             if (status === 'completed') {
               void this.resolveTorrentOutput(taskRef.id, saveDir);
-              this.settleAndPromote(taskRef.id, 'completed');
+              this.handleEngineStatus(taskRef.id, 'completed');
               return;
             }
-            this.settleAndPromote(taskRef.id, mapped, error);
+            this.handleEngineStatus(taskRef.id, mapped, error);
           },
           onLog: (line) => {
             if (!line) return;
@@ -690,7 +1032,7 @@ export class TaskRunner extends EventEmitter {
       );
     } catch (error) {
       const current = this.tasks.get(taskRef.id);
-      if (!current || current.status === 'failed' || current.status === 'paused') return;
+      if (!current || current.status === 'failed' || current.status === 'paused' || current.status === 'cancelled') return;
       throw error;
     }
   }
@@ -736,8 +1078,19 @@ export class TaskRunner extends EventEmitter {
       return;
     }
     this.starting.add(taskId);
-    this.patch(taskId, { status: 'queued', error: undefined });
     try {
+      // A cancel/pause may have landed while this task was waiting for a slot.
+      const latest = this.tasks.get(taskId);
+      if (
+        !latest ||
+        latest.status === 'cancelled' ||
+        latest.status === 'paused' ||
+        latest.status === 'completed' ||
+        latest.status === 'failed'
+      ) {
+        return;
+      }
+      this.patch(taskId, { status: 'queued', error: undefined });
       if (shouldUseTorrentEngine(task)) {
         await this.beginTorrent(task);
       } else if (shouldUseNativeHls(task, this.deps.useNativeHls !== false)) {
@@ -751,8 +1104,46 @@ export class TaskRunner extends EventEmitter {
       }
     } finally {
       this.starting.delete(taskId);
-      this.promoteQueue();
+      // If the task is still 'queued', it never started (e.g. beginTorrent threw before
+      // any status callback). Promoting here would immediately re-enter beginEngine on the
+      // same task before the catch handler marks it failed — repeated failure churn.
+      const after = this.tasks.get(taskId);
+      if (after && after.status !== 'queued') this.promoteQueue();
     }
+  }
+
+  /** Abort the engine currently working on a task (best effort; no-op when idle). */
+  private haltEngines(taskId: string, cancel: boolean): void {
+    if (this.torrentEngine.isRunning(taskId)) {
+      if (cancel) this.torrentEngine.cancel(taskId);
+      else this.torrentEngine.pause(taskId);
+    }
+    if (this.mediaEngine.isRunning(taskId)) {
+      if (cancel) this.mediaEngine.cancel(taskId);
+      else this.mediaEngine.pause(taskId);
+    }
+    if (this.hlsEngine.isRunning(taskId)) {
+      if (cancel) this.hlsEngine.cancel(taskId);
+      else this.hlsEngine.pause(taskId);
+    }
+    // RangeEngine has no distinct cancel: abort is the same and status is resolved by TaskRunner.
+    void this.engine.pause(taskId);
+  }
+
+  /**
+   * Route engine status updates through TaskRunner. If a pause/cancel was requested
+   * just before the engine became active, enforce it here instead of losing the request.
+   */
+  private handleEngineStatus(taskId: string, status: DownloadTask['status'], error?: string): void {
+    const active = status === 'probing' || status === 'downloading' || status === 'merging';
+    if (active) {
+      if (this.cancelling.has(taskId) || this.tasks.get(taskId)?.status === 'cancelled') {
+        this.haltEngines(taskId, true);
+      } else if (this.pauseRequests.has(taskId)) {
+        this.haltEngines(taskId, false);
+      }
+    }
+    this.settleAndPromote(taskId, status, error);
   }
 
   private applyAuthHeaders(url: string, headers: Record<string, string>): Record<string, string> {
@@ -788,15 +1179,21 @@ export class TaskRunner extends EventEmitter {
     }
     const rawUrl = normalizeDownloadUrl(payload.url);
     const magnet = isMagnetUrl(rawUrl);
-    const torrentish = magnet || isTorrentUrl(rawUrl);
-    if (!magnet && !isAllowedDownloadUrl(rawUrl)) {
+    const localTorrent =
+      !magnet && payload.kind === 'torrent' && path.isAbsolute(rawUrl) && fs.existsSync(rawUrl);
+    const torrentish = magnet || localTorrent || isTorrentUrl(rawUrl);
+    if (!magnet && !localTorrent && !isAllowedDownloadUrl(rawUrl)) {
       throw new Error(
         `[TaskRunner] url rejected (http/https/magnet only) url=${rawUrl.slice(0, 80)}`,
       );
     }
     const filename = sanitizeFilename(
       payload.suggestedFilename ||
-        (magnet ? `magnet-${Date.now().toString(36)}` : filenameFromUrl(rawUrl)) ||
+        (localTorrent
+          ? path.basename(rawUrl)
+          : magnet
+            ? `magnet-${Date.now().toString(36)}`
+            : filenameFromUrl(rawUrl)) ||
         'download.bin',
     );
     const platform = !torrentish && (payload.kind === 'video-platform' || isYtDlpUrl(rawUrl));
@@ -818,13 +1215,33 @@ export class TaskRunner extends EventEmitter {
       !torrentish &&
       (platform || isStreamUrl(rawUrl) || isHlsUrl(rawUrl));
     const headers = torrentish ? {} : this.applyAuthHeaders(rawUrl, payload.headers ?? {});
+    const mediaTitle = useMedia && payload.title ? sanitizeFilename(payload.title) : '';
+    const taskId = randomUUID();
     let finalName = applyContentTypeExtension(
-      useMedia ? `${payload.title || filename}` : filename,
+      useMedia ? `${mediaTitle || filename}` : filename,
       null,
     );
-    finalName = uniqueFilename(saveDir, finalName, (p) => fs.existsSync(p) || fs.existsSync(`${p}.part`));
+    finalName = this.claimSavePath(taskId, saveDir, finalName);
+    const repeatRule =
+      isValidRecurrenceRule(payload.repeatRule) && payload.repeatRule !== 'none'
+        ? payload.repeatRule
+        : undefined;
+    const repeatTime = repeatRule && parseHHMM(payload.repeatTime) !== null ? String(payload.repeatTime).trim() : undefined;
+    let scheduledAt =
+      payload.scheduledAt && Number.isFinite(Date.parse(payload.scheduledAt))
+        ? new Date(payload.scheduledAt).toISOString()
+        : undefined;
+    if (repeatRule && !scheduledAt) {
+      const next = computeNextOccurrence(
+        repeatRule,
+        repeatTime,
+        payload.repeatWeekday,
+        new Date(),
+      );
+      if (next) scheduledAt = next.toISOString();
+    }
     const task: DownloadTask = {
-      id: randomUUID(),
+      id: taskId,
       url: rawUrl,
       pageUrl: payload.pageUrl,
       title: payload.title,
@@ -842,12 +1259,28 @@ export class TaskRunner extends EventEmitter {
         platform || isHlsUrl(rawUrl)
           ? this.deps.defaultMediaQuality || 'best'
           : undefined,
+      mediaSubtitles: payload.mediaSubtitles,
+      mediaThumbnail: payload.mediaThumbnail,
+      mediaAudioFormat: isMediaAudioFormat(payload.mediaAudioFormat)
+        ? payload.mediaAudioFormat
+        : undefined,
+      repeatRule,
+      repeatWeekday:
+        repeatRule === 'weekly' && typeof payload.repeatWeekday === 'number'
+          ? Math.min(6, Math.max(0, Math.floor(payload.repeatWeekday)))
+          : undefined,
+      repeatTime,
+      repeatCatchUp: repeatRule ? Boolean(payload.repeatCatchUp) : undefined,
       segments: [],
       headers,
       retryCount: 0,
+      priority: normalizeTaskPriority(payload.priority),
+      expectedSha256: normalizeSha256(payload.expectedSha256),
+      scheduledAt,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
+    if (task.scheduledAt && Date.parse(task.scheduledAt) <= Date.now()) task.scheduledAt = undefined;
     this.upsert(task);
     logTask(task.id, 'created', rawUrl, 'save', task.savePath);
     if (payload.startPaused) {
@@ -885,8 +1318,21 @@ export class TaskRunner extends EventEmitter {
     title?: string;
     suggestedFilename?: string;
     category?: string;
+    priority?: TaskPriority;
+    expectedSha256?: string;
+    saveDir?: string;
+    mediaQuality?: MediaQuality;
+    startPaused?: boolean;
+    scheduledAt?: string;
+    repeatRule?: CapturePayload['repeatRule'];
+    repeatWeekday?: number;
+    repeatTime?: string;
+    repeatCatchUp?: boolean;
+    mediaSubtitles?: boolean;
+    mediaThumbnail?: boolean;
+    mediaAudioFormat?: MediaAudioFormat;
   }): Promise<DownloadTask> {
-    return this.addFromCapture(
+    const task = await this.addFromCapture(
       {
         kind: 'direct',
         url: input.url,
@@ -894,15 +1340,126 @@ export class TaskRunner extends EventEmitter {
         title: input.title,
         suggestedFilename: input.suggestedFilename,
         category: input.category as CapturePayload['category'],
+        priority: input.priority,
+        expectedSha256: input.expectedSha256,
+        saveDir: input.saveDir,
+        startPaused: input.startPaused,
+        scheduledAt: input.scheduledAt,
+        repeatRule: input.repeatRule,
+        repeatWeekday: input.repeatWeekday,
+        repeatTime: input.repeatTime,
+        repeatCatchUp: input.repeatCatchUp,
+        mediaSubtitles: input.mediaSubtitles,
+        mediaThumbnail: input.mediaThumbnail,
+        mediaAudioFormat: input.mediaAudioFormat,
       },
       { skipDedupe: true },
     );
+    if (input.mediaQuality) {
+      return this.patch(task.id, { mediaQuality: input.mediaQuality })!;
+    }
+    return task;
+  }
+
+  /** Tasks selected for export (all when ids is empty). */
+  exportTasks(ids?: string[]): DownloadTask[] {
+    if (!ids || ids.length === 0) return this.list();
+    const wanted = new Set(ids);
+    return this.list().filter((task) => wanted.has(task.id));
+  }
+
+  /**
+   * Import task records parsed from an export file.
+   * Id collisions get a fresh id, the root folder is remapped and nothing starts automatically.
+   */
+  importTasks(input: { tasks: DownloadTask[]; fromRoot: string; toRoot: string }): {
+    imported: number;
+    skipped: number;
+    total: number;
+    remapped: number;
+    renamedIds: number;
+  } {
+    const existingIds = new Set(this.tasks.keys());
+    let imported = 0;
+    let skipped = 0;
+    let remapped = 0;
+    let renamedIds = 0;
+    for (const raw of input.tasks) {
+      try {
+        const prepared = prepareImportedTask(raw, {
+          existingIds,
+          fromRoot: input.fromRoot,
+          toRoot: input.toRoot,
+          newId: () => randomUUID(),
+        });
+        existingIds.add(prepared.task.id);
+        this.tasks.set(prepared.task.id, prepared.task);
+        if (
+          prepared.task.status !== 'completed' &&
+          prepared.task.status !== 'failed' &&
+          prepared.task.status !== 'cancelled'
+        ) {
+          this.reservePath(prepared.task.id, prepared.task.savePath);
+        }
+        imported += 1;
+        if (prepared.remapped) remapped += 1;
+        if (prepared.renamedId) renamedIds += 1;
+      } catch {
+        skipped += 1;
+      }
+    }
+    if (imported > 0) {
+      this.persistNow();
+      this.emit('tasks');
+      this.promoteQueue();
+    }
+    return { imported, skipped, total: input.tasks.length, remapped, renamedIds };
+  }
+
+  /** Tasks that share the same normalized URL (active or completed). */
+  findDuplicates(url: string): { active: DownloadTask[]; completed: DownloadTask[] } {
+    const target = normalizeDownloadUrl(String(url || '').trim());
+    const active: DownloadTask[] = [];
+    const completed: DownloadTask[] = [];
+    for (const task of this.tasks.values()) {
+      if (task.status === 'cancelled') continue;
+      const same = task.url === target || normalizeDownloadUrl(task.url) === target;
+      if (!same) continue;
+      if (task.status === 'completed') completed.push(task);
+      else active.push(task);
+    }
+    return { active, completed };
+  }
+
+  /** Manual “retry now”: reset the retry budget and put a failed/cancelled/paused task back in queue. */
+  async retryNow(taskId: string): Promise<DownloadTask> {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`[TaskRunner] unknown task id=${taskId}`);
+    if (ACTIVE_STATUSES.has(task.status)) return task;
+    this.pendingRetries.delete(taskId);
+    this.cancelling.delete(taskId);
+    this.pauseRequests.delete(taskId);
+    this.finalizing.delete(taskId);
+    this.clearScheduleTimer(taskId);
+    const updated = this.patch(taskId, {
+      status: 'queued',
+      error: undefined,
+      retryCount: 0,
+      speedBps: 0,
+      etaSeconds: null,
+      scheduledAt: undefined,
+    })!;
+    this.promoteQueue();
+    return this.tasks.get(updated.id) || updated;
   }
 
   async clearFailed(): Promise<number> {
     const failed = [...this.tasks.values()].filter((task) => task.status === 'failed');
     for (const task of failed) {
+      this.clearScheduleTimer(task.id);
+      this.releasePathReservations(task.id);
       this.tasks.delete(task.id);
+      await deleteTaskLog(task.id);
     }
     if (failed.length) this.persistNow();
     if (failed.length) this.emit('tasks');
@@ -937,9 +1494,10 @@ export class TaskRunner extends EventEmitter {
         } catch {
           /* ignore */
         }
-        this.settleAndPromote(taskId, status, error);
+        this.handleEngineStatus(taskId, status, error);
       },
       onPathResolved: (taskId: string, savePath: string, filename: string) => {
+        this.reservePath(taskId, savePath);
         this.patch(taskId, { savePath, filename });
         logTask(taskId, 'path resolved', savePath);
       },
@@ -958,20 +1516,54 @@ export class TaskRunner extends EventEmitter {
   async start(taskId: string): Promise<void> {
     const task = this.tasks.get(taskId);
     if (!task) throw new Error(`[TaskRunner] unknown task id=${taskId}`);
-    this.patch(taskId, { status: 'queued', error: undefined });
+    if (
+      this.engine.isRunning(taskId) ||
+      this.mediaEngine.isRunning(taskId) ||
+      this.torrentEngine.isRunning(taskId) ||
+      this.hlsEngine.isRunning(taskId)
+    ) {
+      return;
+    }
+    this.pendingRetries.delete(taskId);
+    this.cancelling.delete(taskId);
+    this.pauseRequests.delete(taskId);
+    this.finalizing.delete(taskId);
+    this.clearScheduleTimer(taskId);
+    this.patch(taskId, { status: 'queued', error: undefined, retryCount: 0, scheduledAt: undefined });
     this.promoteQueue();
   }
 
   async pause(taskId: string): Promise<void> {
-    if (this.torrentEngine.isRunning(taskId)) {
-      this.torrentEngine.pause(taskId);
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`[TaskRunner] unknown task id=${taskId}`);
+    if (
+      task.status === 'paused' ||
+      task.status === 'cancelled' ||
+      task.status === 'completed' ||
+      task.status === 'failed'
+    ) {
       return;
     }
-    if (this.mediaEngine.isRunning(taskId)) {
-      this.mediaEngine.pause(taskId);
+    const anyRunning =
+      this.engine.isRunning(taskId) ||
+      this.mediaEngine.isRunning(taskId) ||
+      this.torrentEngine.isRunning(taskId) ||
+      this.hlsEngine.isRunning(taskId);
+    if (!anyRunning && !this.starting.has(taskId)) {
+      // Queued (or waiting for its schedule) but not yet started: flip to paused.
+      this.clearScheduleTimer(taskId);
+      this.patch(taskId, { status: 'paused', speedBps: 0, etaSeconds: null });
+      this.persistSoon();
       return;
     }
-    await this.engine.pause(taskId);
+    this.pauseRequests.add(taskId);
+    if (!anyRunning) {
+      // Handed to beginEngine but the engine is not active yet — mark paused now;
+      // handleEngineStatus will abort it as soon as it reports any activity.
+      this.patch(taskId, { status: 'paused', speedBps: 0, etaSeconds: null });
+      this.persistSoon();
+    }
+    this.haltEngines(taskId, false);
   }
 
   async resume(taskId: string): Promise<void> {
@@ -981,6 +1573,8 @@ export class TaskRunner extends EventEmitter {
     if (this.torrentEngine.isRunning(taskId) || this.torrentEngine.isPaused(taskId)) {
       const ok = await this.torrentEngine.resumeRpc(taskId);
       if (ok) {
+        this.pauseRequests.delete(taskId);
+        this.finalizing.delete(taskId);
         this.patch(taskId, { status: 'downloading', error: undefined, retryCount: 0 });
         this.persistNow();
         this.emit('tasks');
@@ -990,30 +1584,37 @@ export class TaskRunner extends EventEmitter {
     if (
       this.engine.isRunning(taskId) ||
       this.mediaEngine.isRunning(taskId) ||
-      this.torrentEngine.isRunning(taskId)
+      this.torrentEngine.isRunning(taskId) ||
+      this.hlsEngine.isRunning(taskId)
     ) {
       return;
     }
     this.pendingRetries.delete(taskId);
-    this.patch(taskId, { status: 'queued', error: undefined, retryCount: 0 });
+    this.pauseRequests.delete(taskId);
+    this.cancelling.delete(taskId);
+    this.finalizing.delete(taskId);
+    this.clearScheduleTimer(taskId);
+    this.patch(taskId, { status: 'queued', error: undefined, retryCount: 0, scheduledAt: undefined });
     this.promoteQueue();
   }
 
   async cancel(taskId: string): Promise<void> {
+    const task = this.tasks.get(taskId);
+    if (!task) return;
     this.cancelling.add(taskId);
     this.pendingRetries.delete(taskId);
-    if (this.torrentEngine.isRunning(taskId)) this.torrentEngine.cancel(taskId);
-    if (this.mediaEngine.isRunning(taskId)) {
-      this.mediaEngine.cancel(taskId);
-    }
-    await this.engine.cancel(taskId);
+    this.pauseRequests.delete(taskId);
+    this.clearScheduleTimer(taskId);
+    this.haltEngines(taskId, true);
     this.patch(taskId, { status: 'cancelled', speedBps: 0, etaSeconds: null, error: undefined });
+    this.releasePathReservations(taskId);
     this.persistNow();
     // Keep cancelling until engines report settle; clear if nothing was running.
     if (
       !this.torrentEngine.isRunning(taskId) &&
       !this.mediaEngine.isRunning(taskId) &&
-      !this.engine.isRunning(taskId)
+      !this.engine.isRunning(taskId) &&
+      !this.hlsEngine.isRunning(taskId)
     ) {
       this.cancelling.delete(taskId);
     }
@@ -1034,12 +1635,25 @@ export class TaskRunner extends EventEmitter {
     return this.patch(taskId, { mediaQuality: quality })!;
   }
 
+  /** Change queue priority (0 high, 1 normal, 2 low). Takes effect on the next queue pass. */
+  setTaskPriority(taskId: string, priority: TaskPriority): DownloadTask {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`[TaskRunner] unknown task id=${taskId}`);
+    const next = normalizeTaskPriority(priority);
+    const updated = this.patch(taskId, { priority: next })!;
+    if (updated.status === 'queued') this.promoteQueue();
+    return updated;
+  }
+
   async pauseAll(): Promise<number> {
-    const targets = [...this.tasks.values()].filter((task) => ACTIVE_STATUSES.has(task.status));
+    const targets = [...this.tasks.values()].filter(
+      (task) =>
+        ACTIVE_STATUSES.has(task.status) ||
+        task.status === 'queued' ||
+        this.starting.has(task.id),
+    );
     for (const task of targets) {
-      if (this.torrentEngine.isRunning(task.id)) this.torrentEngine.pause(task.id);
-      else if (this.mediaEngine.isRunning(task.id)) this.mediaEngine.pause(task.id);
-      else await this.engine.pause(task.id);
+      await this.pause(task.id).catch(() => undefined);
     }
     return targets.length;
   }
@@ -1050,6 +1664,7 @@ export class TaskRunner extends EventEmitter {
       if (task.status === 'paused' || task.status === 'queued' || task.status === 'failed') {
         this.pendingRetries.delete(task.id);
         this.cancelling.delete(task.id);
+        this.pauseRequests.delete(task.id);
         this.patch(task.id, { status: 'queued', error: undefined, retryCount: 0 });
         count += 1;
       }
@@ -1062,8 +1677,19 @@ export class TaskRunner extends EventEmitter {
     const finished = [...this.tasks.values()].filter(
       (task) => task.status === 'completed' || task.status === 'cancelled',
     );
+    const sidecarDir = path.join(this.deps.userDataDir, 'tasks');
     for (const task of finished) {
       this.tasks.delete(task.id);
+      this.releasePathReservations(task.id);
+      this.pauseRequests.delete(task.id);
+      this.finalizing.delete(task.id);
+      this.clearScheduleTimer(task.id);
+      // Cancelled tasks keep their range sidecar; never leave orphan metadata behind.
+      await fsp.rm(sidecarPathFor(sidecarDir, task.id), { force: true }).catch(() => undefined);
+      await fsp
+        .rm(sidecarPathFor(sidecarDir, `${task.id}::torrent-meta`), { force: true })
+        .catch(() => undefined);
+      await deleteTaskLog(task.id);
     }
     if (finished.length) this.persistNow();
     if (finished.length) this.emit('tasks');
@@ -1072,17 +1698,49 @@ export class TaskRunner extends EventEmitter {
   }
 
   async remove(taskId: string, deleteFiles: boolean): Promise<void> {
-    if (this.torrentEngine.isRunning(taskId)) this.torrentEngine.cancel(taskId);
-    if (this.mediaEngine.isRunning(taskId)) this.mediaEngine.cancel(taskId);
-    await this.engine.cancel(taskId);
     const task = this.tasks.get(taskId);
+    this.pauseRequests.delete(taskId);
+    this.cancelling.add(taskId);
+    this.pendingRetries.delete(taskId);
+    this.haltEngines(taskId, true);
+    // Wait briefly for engines to release file handles; Windows refuses to delete open files.
+    const deadline = Date.now() + 3000;
+    while (
+      (this.engine.isRunning(taskId) ||
+        this.mediaEngine.isRunning(taskId) ||
+        this.torrentEngine.isRunning(taskId) ||
+        this.hlsEngine.isRunning(taskId)) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    this.cancelling.delete(taskId);
+    this.finalizing.delete(taskId);
+    this.clearScheduleTimer(taskId);
     this.tasks.delete(taskId);
+    this.releasePathReservations(taskId);
+    if (deleteFiles) this.hashIndex.removeTask(taskId);
     this.persistNow();
     this.emit('tasks');
     if (deleteFiles && task) {
-      await fsp.rm(task.savePath, { force: true }).catch(() => undefined);
-      await fsp.rm(`${task.savePath}.part`, { force: true }).catch(() => undefined);
+      const target = task.savePath;
+      const isDir = await fsp
+        .stat(target)
+        .then((s) => s.isDirectory())
+        .catch(() => false);
+      if (isDir) {
+        await fsp.rm(target, { recursive: true, force: true }).catch(() => undefined);
+      } else {
+        await fsp.rm(target, { force: true }).catch(() => undefined);
+        await fsp.rm(`${target}.part`, { force: true }).catch(() => undefined);
+      }
     }
+    const sidecarDir = path.join(this.deps.userDataDir, 'tasks');
+    await fsp.rm(sidecarPathFor(sidecarDir, taskId), { force: true }).catch(() => undefined);
+    await fsp
+      .rm(sidecarPathFor(sidecarDir, `${taskId}::torrent-meta`), { force: true })
+      .catch(() => undefined);
+    await deleteTaskLog(taskId);
     this.promoteQueue();
   }
 }
