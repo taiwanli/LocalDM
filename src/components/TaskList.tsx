@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import type { DownloadTask, TaskPriority } from '@shared/types';
-import { STATUS_LABELS, TASK_PRIORITY_LABELS } from '@shared/types';
+import { useEffect, useRef, useState, type CSSProperties, type DragEvent } from 'react';
+import type { Category, DownloadTask, TaskPriority } from '@shared/types';
+import { CATEGORY_LABELS, STATUS_LABELS, TASK_PRIORITY_LABELS } from '@shared/types';
+import type { BatchUpdatePatch } from '@shared/ipc';
 import {
   TASK_SORT_LABELS,
   type SortDirection,
@@ -30,6 +31,9 @@ interface Props {
   onRevealInFolder?: (task: DownloadTask) => void;
   onOpenFile?: (task: DownloadTask) => void;
   onSetPriority?: (id: string, priority: TaskPriority) => void;
+  onMoveQueue?: (id: string, direction: 'up' | 'down') => void;
+  onReorderQueue?: (id: string, targetId: string) => void;
+  onBatchUpdate?: (ids: string[], patch: BatchUpdatePatch) => Promise<unknown> | void;
   onRequestDelete?: (ids: string[]) => void;
   page?: number;
   pageCount?: number;
@@ -68,6 +72,9 @@ export function TaskList({
   onRevealInFolder,
   onOpenFile,
   onSetPriority,
+  onMoveQueue,
+  onReorderQueue,
+  onBatchUpdate,
   onRequestDelete,
   page = 1,
   pageCount = 1,
@@ -77,11 +84,21 @@ export function TaskList({
   onPageSizeChange,
 }: Props) {
   const [menu, setMenu] = useState<MenuState>(null);
+  const [batchDir, setBatchDir] = useState('');
+  const [batchMsg, setBatchMsg] = useState<string | null>(null);
+  const dragIdRef = useRef<string | null>(null);
   const headerCheckbox = useRef<HTMLInputElement>(null);
   const closeMenu = () => setMenu(null);
 
   const selectedCount = tasks.filter((task) => selectedIds.includes(task.id)).length;
   const allSelected = tasks.length > 0 && selectedCount === tasks.length;
+  const runBatch = (patch: BatchUpdatePatch, label: string): void => {
+    if (!onBatchUpdate || selectedIds.length === 0) return;
+    setBatchMsg(null);
+    void Promise.resolve(onBatchUpdate(selectedIds, patch))
+      .then(() => setBatchMsg(`已批量更新 ${selectedIds.length} 项：${label}`))
+      .catch((error: unknown) => setBatchMsg(error instanceof Error ? error.message : String(error)));
+  };
 
   useEffect(() => {
     if (headerCheckbox.current) {
@@ -128,6 +145,64 @@ export function TaskList({
           {selectedCount > 0 && (
             <span className="sel-count">
               {tr('已选')} {selectedCount} {tr('项')}
+            </span>
+          )}
+          {selectedCount > 0 && onBatchUpdate && (
+            <span className="batch-tools" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <select
+                className="ldm-select pager-select"
+                value=""
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => {
+                  if (e.target.value === '') return;
+                  runBatch({ priority: Number(e.target.value) as TaskPriority }, `优先级=${TASK_PRIORITY_LABELS[Number(e.target.value) as TaskPriority]}`);
+                  e.target.value = '';
+                }}
+                title="批量设置优先级"
+                aria-label="批量设置优先级"
+              >
+                <option value="">批量优先级…</option>
+                {PRIORITY_OPTIONS.map((value) => (
+                  <option key={value} value={value}>{TASK_PRIORITY_LABELS[value]}</option>
+                ))}
+              </select>
+              <select
+                className="ldm-select pager-select"
+                value=""
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => {
+                  if (!e.target.value) return;
+                  runBatch({ category: e.target.value as Category }, `分类=${CATEGORY_LABELS[e.target.value as Category]}`);
+                  e.target.value = '';
+                }}
+                title="批量设置分类"
+                aria-label="批量设置分类"
+              >
+                <option value="">批量分类…</option>
+                {(Object.keys(CATEGORY_LABELS) as Category[]).map((value) => (
+                  <option key={value} value={value}>{CATEGORY_LABELS[value]}</option>
+                ))}
+              </select>
+              <input
+                className="ldm-input"
+                style={{ height: 28, width: 170, fontSize: 12 }}
+                placeholder="批量保存目录（仅排队）"
+                value={batchDir}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => setBatchDir(e.target.value)}
+              />
+              <AppButton
+                variant="quiet"
+                size="sm"
+                disabled={!batchDir.trim()}
+                onClick={() => {
+                  runBatch({ saveDir: batchDir.trim() }, `保存目录=${batchDir.trim()}`);
+                  setBatchDir('');
+                }}
+              >
+                应用目录
+              </AppButton>
+              {batchMsg && <span className="ldm-hint">{batchMsg}</span>}
             </span>
           )}
         </div>
@@ -189,6 +264,32 @@ export function TaskList({
                   tabIndex={0}
                   className={`row task-row${selected ? ' is-selected' : ''}`}
                   data-status={t.status}
+                  draggable={t.status === 'queued' && Boolean(onReorderQueue)}
+                  onDragStart={(event) => {
+                    const e = event as unknown as DragEvent<HTMLDivElement>;
+                    dragIdRef.current = t.id;
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', t.id);
+                  }}
+                  onDragOver={(event) => {
+                    const e = event as unknown as DragEvent<HTMLDivElement>;
+                    if (t.status === 'queued' && dragIdRef.current && dragIdRef.current !== t.id) {
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                    }
+                  }}
+                  onDrop={(event) => {
+                    const e = event as unknown as DragEvent<HTMLDivElement>;
+                    const dragged = dragIdRef.current || e.dataTransfer.getData('text/plain');
+                    dragIdRef.current = null;
+                    if (dragged && dragged !== t.id && t.status === 'queued') {
+                      e.preventDefault();
+                      onReorderQueue?.(dragged, t.id);
+                    }
+                  }}
+                  onDragEnd={() => {
+                    dragIdRef.current = null;
+                  }}
                   onClick={(e) => onSelect(t.id, e.ctrlKey || e.metaKey)}
                   onDoubleClick={() => onOpenDetail(t.id)}
                   onKeyDown={(e) => {
@@ -307,6 +408,34 @@ export function TaskList({
                 <Icon name="download" size={14} />
                 {tr('打开文件')}
               </button>
+              {menu.task.status === 'queued' && onMoveQueue && (
+                <>
+                  <div className="ctx-divider" />
+                  <div className="ctx-label">{tr('队列顺序（也可在列表中拖拽）')}</div>
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    onClick={() => {
+                      onMoveQueue(menu.task.id, 'up');
+                      closeMenu();
+                    }}
+                  >
+                    <Icon name="chevronLeft" size={14} />
+                    {tr('上移')}
+                  </button>
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    onClick={() => {
+                      onMoveQueue(menu.task.id, 'down');
+                      closeMenu();
+                    }}
+                  >
+                    <Icon name="chevronRight" size={14} />
+                    {tr('下移')}
+                  </button>
+                </>
+              )}
               {onSetPriority && (
                 <>
                   <div className="ctx-divider" />

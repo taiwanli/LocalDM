@@ -40,7 +40,8 @@ import {
 import { buildAfterAllCommand, isValidAfterAllAction } from './systemActions';
 import { isAllTasksSettledForPower } from './engine/postComplete';
 import { TaskRunner, clampRunnerSettings } from './engine/taskRunner';
-import { RuleStore, rulesFilePath } from './ruleStore';
+import { RuleHitStore, RuleStore, ruleHitsFilePath, rulesFilePath } from './ruleStore';
+import { WebhookOutbox } from './webhookOutbox';
 import {
   TRACKER_CACHE_FILE,
   fetchTrackerSubscription,
@@ -67,12 +68,15 @@ import { parseCaptureBody } from './api/protocol';
 import type {
   AddTaskOptions,
   ApiAuditEntry,
+  BatchUpdatePatch,
+  CleanupResult,
   PlaylistProbeResult,
   ProxyTestResult,
   TaskImportResult,
   TrafficSnapshot,
   UpdateDownloadResult,
   UpdateInfo,
+  WebhookDeliveryInfo,
 } from '../shared/ipc';
 import type { CapturePayload, DuplicatePolicy, UpdateChannel } from '../shared/types';
 import { deleteTaskLog, getLogDir, initLogger, log, logError } from './logger';
@@ -134,6 +138,11 @@ let feedTimer: NodeJS.Timeout | null = null;
 let feedKickTimer: NodeJS.Timeout | null = null;
 let updateTimer: NodeJS.Timeout | null = null;
 let updateKickTimer: NodeJS.Timeout | null = null;
+let trackerTimer: NodeJS.Timeout | null = null;
+let webhookTimer: NodeJS.Timeout | null = null;
+let cleanupTimer: NodeJS.Timeout | null = null;
+let webhookOutboxInstance: WebhookOutbox | null = null;
+let ruleHitStoreInstance: RuleHitStore | null = null;
 let updateKicked = false;
 let lastUpdateNotifiedVersion = '';
 let apiAudit: ApiAuditEntry[] = [];
@@ -294,7 +303,12 @@ function effectiveBtTrackers(settings: AppSettings): string {
 
 let trackerRefreshPromise: Promise<{ url: string; updatedAt: string; count: number; updated: boolean }> | null = null;
 
-/** Refresh the tracker subscription, reusing cache when fresher than 24h unless forced. */
+/** Refresh the tracker subscription, reusing cache when fresher than btTrackerRefreshHours unless forced. */
+function trackerCacheMaxAgeMs(): number {
+  const hours = Math.max(1, Math.floor(Number(loadSettings().btTrackerRefreshHours ?? 24) || 24));
+  return hours * 3600 * 1000;
+}
+
 function refreshTrackerSubscription(
   force = false,
 ): Promise<{ url: string; updatedAt: string; count: number; updated: boolean }> {
@@ -307,7 +321,7 @@ function refreshTrackerSubscription(
       cache &&
       cache.url === url &&
       Number.isFinite(Date.parse(cache.updatedAt)) &&
-      Date.now() - Date.parse(cache.updatedAt) < 24 * 3600 * 1000;
+      Date.now() - Date.parse(cache.updatedAt) < trackerCacheMaxAgeMs();
     if (!force && fresh && cache) {
       return { url, updatedAt: cache.updatedAt, count: cache.trackers.length, updated: false };
     }
@@ -323,6 +337,93 @@ function refreshTrackerSubscription(
   return trackerRefreshPromise;
 }
 
+/** Independent periodic tracker-subscription refresh; interval comes from btTrackerRefreshHours (0 disables). */
+function refreshTrackerTimer(): void {
+  if (trackerTimer) {
+    clearInterval(trackerTimer);
+    trackerTimer = null;
+  }
+  const settings = loadSettings();
+  const hours = Math.max(0, Math.min(168, Math.floor(Number(settings.btTrackerRefreshHours ?? 24) || 0)));
+  if (!settings.btTrackerSubscribeUrl || hours <= 0) return;
+  trackerTimer = setInterval(() => {
+    void refreshTrackerSubscription(true).catch((error: unknown) =>
+      logError('scheduled tracker refresh failed', error instanceof Error ? error.message : String(error)),
+    );
+  }, hours * 3600 * 1000);
+  trackerTimer.unref?.();
+}
+
+async function runExpiredCleanup(force = false): Promise<CleanupResult> {
+  const settings = loadSettings();
+  const retentionDays = Math.max(1, Math.min(3650, Math.floor(Number(settings.cleanupRetentionDays ?? 30) || 30)));
+  if ((!settings.cleanupEnabled && !force) || !taskRunner) {
+    return { removed: 0, deletedFiles: 0, retentionDays };
+  }
+  const result = await taskRunner.cleanupExpiredTasks({
+    retentionDays,
+    deleteFiles: Boolean(settings.cleanupDeleteFiles),
+  });
+  if (result.removed) {
+    log('cleanup expired tasks', result.removed, 'deletedFiles', result.deletedFiles);
+    broadcastTasks();
+  }
+  return result;
+}
+
+function refreshCleanupTimer(): void {
+  if (cleanupTimer) {
+    clearInterval(cleanupTimer);
+    cleanupTimer = null;
+  }
+  if (!loadSettings().cleanupEnabled) return;
+  cleanupTimer = setInterval(() => {
+    void runExpiredCleanup().catch((error: unknown) =>
+      logError('scheduled cleanup failed', error instanceof Error ? error.message : String(error)),
+    );
+  }, 3600 * 1000);
+  cleanupTimer.unref?.();
+}
+
+function getRuleHitStore(): RuleHitStore {
+  if (!ruleHitStoreInstance) {
+    ruleHitStoreInstance = new RuleHitStore(ruleHitsFilePath(userDataDir()));
+  }
+  return ruleHitStoreInstance;
+}
+
+function recordRuleHit(hit: Omit<import('../shared/rules').RuleHit, 'id' | 'at'>): void {
+  try {
+    getRuleHitStore().record(hit);
+  } catch {
+    /* hit history is best effort */
+  }
+}
+
+function getWebhookOutbox(): WebhookOutbox {
+  if (!webhookOutboxInstance) {
+    webhookOutboxInstance = new WebhookOutbox(path.join(userDataDir(), 'webhook-outbox.json'), {
+      secretProvider: () => loadSettings().webhookSecret || undefined,
+    });
+  }
+  return webhookOutboxInstance;
+}
+
+function kickWebhookOutbox(): void {
+  void getWebhookOutbox()
+    .processDue()
+    .catch((error: unknown) => logError('webhook outbox failed', error instanceof Error ? error.message : String(error)));
+}
+
+function startWebhookOutboxTimer(): void {
+  if (webhookTimer) clearInterval(webhookTimer);
+  webhookTimer = setInterval(() => {
+    if (getWebhookOutbox().nextWakeUpAt() !== null) kickWebhookOutbox();
+  }, 3000);
+  webhookTimer.unref?.();
+  kickWebhookOutbox();
+}
+
 let pluginManagerInstance: PluginManager | null = null;
 function pluginsDir(): string {
   return path.join(userDataDir(), 'plugins');
@@ -335,7 +436,7 @@ function getPluginManager(): PluginManager {
   return pluginManagerInstance;
 }
 
-/** Fire-and-forget webhook delivery for a task lifecycle event. */
+/** Queue a webhook delivery durably; the outbox retries failures with exponential backoff. */
 function dispatchWebhookEvent(event: WebhookEvent, task: DownloadTask): void {
   const settings = loadSettings();
   const url = String(settings.webhookUrl || '').trim();
@@ -345,9 +446,12 @@ function dispatchWebhookEvent(event: WebhookEvent, task: DownloadTask): void {
     return;
   }
   if (!eventEnabled(settings.webhookEvents, event)) return;
-  void deliverWebhook({ url, secret: settings.webhookSecret || undefined, event, task }).catch((error: unknown) => {
-    logError('webhook delivery failed', event, error instanceof Error ? error.message : String(error));
-  });
+  try {
+    getWebhookOutbox().enqueue(event, task, url);
+    kickWebhookOutbox();
+  } catch (error) {
+    logError('webhook enqueue failed', event, error instanceof Error ? error.message : String(error));
+  }
 }
 
 /** Run sandboxed plugins for a hook, apply copy/move/notify actions. */
@@ -1225,6 +1329,17 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
     autoLaunch: Boolean(base.autoLaunch),
     archiveOnComplete: Boolean(base.archiveOnComplete),
     archiveDir: String(base.archiveDir || '').trim(),
+    postExtractArchive: Boolean(base.postExtractArchive),
+    postExtractDir: String(base.postExtractDir || '').trim(),
+    postTranscodeEnabled: Boolean(base.postTranscodeEnabled),
+    postTranscodeTarget:
+      base.postTranscodeTarget === 'mp3' || base.postTranscodeTarget === 'm4a'
+        ? base.postTranscodeTarget
+        : 'mp4',
+    cleanupEnabled: Boolean(base.cleanupEnabled),
+    cleanupRetentionDays: Math.max(1, Math.min(3650, Math.floor(Number(base.cleanupRetentionDays ?? 30) || 30))),
+    cleanupDeleteFiles: Boolean(base.cleanupDeleteFiles),
+    btTrackerRefreshHours: Math.max(0, Math.min(168, Math.floor(Number(base.btTrackerRefreshHours ?? 24) || 0))),
     afterAllComplete: isValidAfterAllAction(base.afterAllComplete) ? base.afterAllComplete : 'none',
     duplicatePolicy: (['ask', 'skip', 'copy', 'overwrite'] as DuplicatePolicy[]).includes(
       base.duplicatePolicy as DuplicatePolicy,
@@ -1258,6 +1373,9 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
     hfToken: String(base.hfToken || ''),
     siteHeaders: (() => {
       const parsed = parseSiteHeaders(base.siteHeaders);
+      if (raw.siteHeaders !== undefined && parsed.errors.length) {
+        throw new Error(`站点请求头无效：${parsed.errors.join('；')}`);
+      }
       return Object.keys(parsed.map).length ? JSON.stringify(parsed.map) : '';
     })(),
     minimizeToTray: Boolean(base.minimizeToTray),
@@ -1354,11 +1472,17 @@ async function applySettingsToRunner(runner: TaskRunner, next: AppSettings): Pro
     downloadMode: normalized.downloadMode,
     archiveOnComplete: normalized.archiveOnComplete,
     archiveDir: normalized.archiveDir,
+    postExtractArchive: normalized.postExtractArchive,
+    postExtractDir: normalized.postExtractDir,
+    postTranscodeEnabled: normalized.postTranscodeEnabled,
+    postTranscodeTarget: normalized.postTranscodeTarget,
     appRoot: app.getAppPath(),
   });
   scheduleTimer && clearTimeout(scheduleTimer);
   scheduleTimer = null;
   refreshScheduleTimer();
+  refreshTrackerTimer();
+  refreshCleanupTimer();
   applyGlobalShortcuts(normalized);
   refreshUpdateAutoTimer();
   buildAppMenu();
@@ -1487,9 +1611,34 @@ function registerIpc(runner: TaskRunner): void {
     runner.updateDeps({ rules: next });
     return next;
   });
+  ipcMain.handle('rules:reorder', async (_event, ids: string[]) => {
+    if (!Array.isArray(ids)) throw new Error('[IPC] rule ids required');
+    const next = getRuleStore().reorder(ids.filter((id): id is string => typeof id === 'string'));
+    runner.updateDeps({ rules: next });
+    return next;
+  });
+  ipcMain.handle('rules:listHits', async () => getRuleHitStore().list());
   ipcMain.handle('plugins:list', async (): Promise<PluginInfo[]> => getPluginManager().list());
   ipcMain.handle('bt:updateTrackers', async () => refreshTrackerSubscription(true));
   ipcMain.handle('plugins:reload', async (): Promise<PluginInfo[]> => getPluginManager().reload());
+  ipcMain.handle('plugins:setEnabled', async (_event, id: string, enabled: boolean): Promise<PluginInfo[]> => {
+    if (typeof id !== 'string' || !id) throw new Error('[IPC] plugin id required');
+    return getPluginManager().setEnabled(id, Boolean(enabled));
+  });
+  ipcMain.handle('webhooks:list', async (): Promise<WebhookDeliveryInfo[]> =>
+    getWebhookOutbox().list() as WebhookDeliveryInfo[],
+  );
+  ipcMain.handle('webhooks:replay', async (_event, id: string): Promise<WebhookDeliveryInfo | null> => {
+    if (typeof id !== 'string' || !id) throw new Error('[IPC] delivery id required');
+    const record = getWebhookOutbox().replay(id);
+    if (record) kickWebhookOutbox();
+    return record as WebhookDeliveryInfo | null;
+  });
+  ipcMain.handle('webhooks:remove', async (_event, id: string): Promise<boolean> => {
+    if (typeof id !== 'string' || !id) throw new Error('[IPC] delivery id required');
+    return getWebhookOutbox().remove(id);
+  });
+  ipcMain.handle('maintenance:cleanup', async (): Promise<CleanupResult> => runExpiredCleanup(true));
   ipcMain.handle('plugins:openDir', async () => {
     const dir = pluginsDir();
     fs.mkdirSync(dir, { recursive: true });
@@ -1657,6 +1806,32 @@ function registerIpc(runner: TaskRunner): void {
     const task = runner.setTaskPriority(taskId, normalizeTaskPriority(priority));
     broadcastTasks();
     return task;
+  });
+  ipcMain.handle('tasks:moveQueue', async (_event, taskId: string, direction: 'up' | 'down') => {
+    if (typeof taskId !== 'string' || !taskId) throw new Error('[IPC] taskId required');
+    if (direction !== 'up' && direction !== 'down') throw new Error('[IPC] invalid direction');
+    const task = runner.moveTaskInQueue(taskId, direction);
+    broadcastTasks();
+    return task;
+  });
+  ipcMain.handle('tasks:reorderQueue', async (_event, taskId: string, targetTaskId: string) => {
+    if (typeof taskId !== 'string' || !taskId) throw new Error('[IPC] taskId required');
+    if (typeof targetTaskId !== 'string' || !targetTaskId) throw new Error('[IPC] targetTaskId required');
+    const task = runner.reorderQueueTask(taskId, targetTaskId);
+    broadcastTasks();
+    return task;
+  });
+  ipcMain.handle('tasks:batchUpdate', async (_event, ids: string[], patch: BatchUpdatePatch) => {
+    if (!Array.isArray(ids)) throw new Error('[IPC] ids required');
+    const cleanPatch: BatchUpdatePatch = {};
+    if (patch && typeof patch === 'object') {
+      if (patch.priority !== undefined) cleanPatch.priority = normalizeTaskPriority(patch.priority);
+      if (patch.category !== undefined) cleanPatch.category = patch.category;
+      if (patch.saveDir !== undefined) cleanPatch.saveDir = String(patch.saveDir);
+    }
+    const result = runner.batchUpdate(ids, cleanPatch);
+    broadcastTasks();
+    return result;
   });
   ipcMain.handle('tools:list', async () => listTools(toolResolveOptions(loadSettings())));
   ipcMain.handle('tools:install', async (_event, kind: ToolKind) => {
@@ -2207,6 +2382,11 @@ if (!gotLock) {
       rules: getRuleStore().list(),
       archiveOnComplete: settings.archiveOnComplete,
       archiveDir: settings.archiveDir,
+      postExtractArchive: settings.postExtractArchive,
+      postExtractDir: settings.postExtractDir,
+      postTranscodeEnabled: settings.postTranscodeEnabled,
+      postTranscodeTarget: settings.postTranscodeTarget,
+      onRuleMatched: recordRuleHit,
       onTaskStatusSettled: handleTaskSettled,
       onTaskCreated: handleTaskCreated,
     });
@@ -2223,6 +2403,9 @@ if (!gotLock) {
     refreshUpdateAutoTimer();
     startTrafficSampler();
     startSubscriptionPolling();
+    startWebhookOutboxTimer();
+    refreshTrackerTimer();
+    refreshCleanupTimer();
     if (settings.btTrackerSubscribeUrl) {
       void refreshTrackerSubscription(false).catch((error: unknown) =>
         logError('tracker subscription refresh failed', error instanceof Error ? error.message : String(error)),
@@ -2273,6 +2456,21 @@ if (!gotLock) {
           remove: async (id, deleteFiles) => {
             await taskRunner!.remove(id, deleteFiles);
             broadcastTasks();
+          },
+          move: (id, direction) => {
+            const task = taskRunner!.moveTaskInQueue(id, direction);
+            broadcastTasks();
+            return task;
+          },
+          reorder: (id, targetTaskId) => {
+            const task = taskRunner!.reorderQueueTask(id, targetTaskId);
+            broadcastTasks();
+            return task;
+          },
+          batch: (ids, patch) => {
+            const result = taskRunner!.batchUpdate(ids, patch as BatchUpdatePatch);
+            broadcastTasks();
+            return result;
           },
         },
         stats: () => {
@@ -2327,11 +2525,28 @@ if (!gotLock) {
               },
               { downloadDir: loadSettings().downloadDir },
             ),
+          reorder: (ids) => {
+            const next = getRuleStore().reorder(ids);
+            taskRunner!.updateDeps({ rules: next });
+            return next;
+          },
+          listHits: () => getRuleHitStore().list(),
         },
         plugins: {
           list: () => getPluginManager().list(),
           reload: () => getPluginManager().reload(),
+          setEnabled: (id, enabled) => getPluginManager().setEnabled(id, enabled),
         },
+        webhooks: {
+          list: () => getWebhookOutbox().list(),
+          replay: (id) => {
+            const record = getWebhookOutbox().replay(id);
+            if (record) kickWebhookOutbox();
+            return record;
+          },
+          remove: (id) => getWebhookOutbox().remove(id),
+        },
+        cleanup: () => runExpiredCleanup(true),
         testWebhook: async () => {
           const settingsNow = loadSettings();
           const url = String(settingsNow.webhookUrl || '').trim();
@@ -2424,6 +2639,9 @@ if (!gotLock) {
     if (updateTimer) clearInterval(updateTimer);
     if (updateKickTimer) clearTimeout(updateKickTimer);
     if (scheduleTimer) clearTimeout(scheduleTimer);
+    if (trackerTimer) clearInterval(trackerTimer);
+    if (webhookTimer) clearInterval(webhookTimer);
+    if (cleanupTimer) clearInterval(cleanupTimer);
     try {
       globalShortcut.unregisterAll();
     } catch {

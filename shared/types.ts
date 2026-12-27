@@ -249,6 +249,21 @@ export interface SegmentProgress {
   done: number;
 }
 
+export interface SourceSwitchRecord {
+  at: string;
+  from: string;
+  to: string;
+  reason: string;
+}
+
+export interface PostProcessStep {
+  kind: 'extract' | 'transcode';
+  status: 'done' | 'skipped' | 'error';
+  detail: string;
+  output?: string;
+  at: string;
+}
+
 export interface DownloadTask {
   id: string;
   url: string;
@@ -276,6 +291,18 @@ export interface DownloadTask {
   effectiveConnections?: number;
   /** Queue priority; missing means normal (1). */
   priority?: TaskPriority;
+  /** Manual queue order within a priority bucket (lower runs first). */
+  queueOrder?: number;
+  /** Source URL that actually delivered the file (defaults to url; updated on mirror failover). */
+  activeSourceUrl?: string;
+  /** Number of automatic mirror/source switches performed for this task. */
+  sourceSwitchCount?: number;
+  /** Most recent source switches (newest last, capped). */
+  sourceHistory?: SourceSwitchRecord[];
+  /** Files or directories produced by post-processing (extracted folder, transcoded file). */
+  derivedFiles?: string[];
+  /** Post-processing steps executed after completion. */
+  postProcessSteps?: PostProcessStep[];
   /** Expected SHA-256 (64 hex chars) supplied by the user; verified after completion. */
   expectedSha256?: string;
   /** Actual SHA-256 computed after the download completes. */
@@ -467,6 +494,21 @@ export interface AppSettings {
   archiveOnComplete: boolean;
   /** Destination directory for completed file archiving; empty disables moving. */
   archiveDir: string;
+  /** Automatically extract .zip/.tar/.tar.gz archives after completion (zip-slip safe). */
+  postExtractArchive: boolean;
+  /** Optional extraction destination; empty extracts to a sibling "<name>.extracted" folder. */
+  postExtractDir: string;
+  /** Automatically run ffmpeg on completed media files. */
+  postTranscodeEnabled: boolean;
+  /** Post-process transcode target: video mp4 or audio mp3/m4a. */
+  postTranscodeTarget: 'mp4' | 'mp3' | 'm4a';
+  /** Periodically remove completed/cancelled tasks older than cleanupRetentionDays. */
+  cleanupEnabled: boolean;
+  cleanupRetentionDays: number;
+  /** When true expired cleanup also deletes the task's file(s). */
+  cleanupDeleteFiles: boolean;
+  /** Tracker subscription refresh interval in hours (0 disables the timer). */
+  btTrackerRefreshHours: number;
   /** Action to run once every task has settled (after at least one completed). */
   afterAllComplete: AfterAllCompleteAction;
   /** Behavior when a link that already exists in the list is added again. */
@@ -576,6 +618,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoLaunch: false,
   archiveOnComplete: false,
   archiveDir: '',
+  postExtractArchive: false,
+  postExtractDir: '',
+  postTranscodeEnabled: false,
+  postTranscodeTarget: 'mp4',
+  cleanupEnabled: false,
+  cleanupRetentionDays: 30,
+  cleanupDeleteFiles: false,
+  btTrackerRefreshHours: 24,
   afterAllComplete: 'none',
   duplicatePolicy: 'ask',
   scheduleEnabled: false,

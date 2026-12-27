@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import type { DownloadRule, RuleResolution, RuleSource } from '@shared/rules';
-import { RULE_SOURCE_LABELS } from '@shared/rules';
+import { useEffect, useRef, useState } from 'react';
+import type { DownloadRule, RuleHit, RuleResolution, RuleSource } from '@shared/rules';
+import { RULE_SOURCE_LABELS, validateRuleRegexPatterns } from '@shared/rules';
 import type { Category, TaskPriority } from '@shared/types';
 import { CATEGORY_LABELS, TASK_PRIORITY_LABELS } from '@shared/types';
 import { Switch } from 'glisse';
@@ -21,6 +21,7 @@ interface Draft {
   domains: string;
   extensions: string;
   keywords: string;
+  regex: string;
   sources: RuleSource[];
   saveDir: string;
   filenameTemplate: string;
@@ -37,6 +38,7 @@ const EMPTY: Draft = {
   domains: '',
   extensions: '',
   keywords: '',
+  regex: '',
   sources: [],
   saveDir: '',
   filenameTemplate: '',
@@ -64,6 +66,7 @@ function draftFromRule(rule: DownloadRule): Draft {
     domains: (rule.match.domains || []).join(', '),
     extensions: (rule.match.extensions || []).join(', '),
     keywords: (rule.match.keywords || []).join(', '),
+    regex: (rule.match.regex || []).join('\n'),
     sources: rule.match.sources || [],
     saveDir: rule.action.saveDir || '',
     filenameTemplate: rule.action.filenameTemplate || '',
@@ -84,6 +87,16 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
   const [previewUrl, setPreviewUrl] = useState('https://example.com/files/archive.zip');
   const [previewSource, setPreviewSource] = useState<RuleSource>('manual');
   const [preview, setPreview] = useState<RuleResolution | null>(null);
+  const [hits, setHits] = useState<RuleHit[]>([]);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const reloadHits = () => {
+    if (!window.localdm?.listRuleHits) return;
+    void window.localdm
+      .listRuleHits()
+      .then((list) => setHits(list))
+      .catch(() => undefined);
+  };
 
   useEffect(() => {
     const bridge = window.localdm;
@@ -92,6 +105,7 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
       .listRules()
       .then((list) => setRules(list))
       .catch(() => undefined);
+    reloadHits();
   }, []);
 
   const applyList = (list: DownloadRule[]): void => {
@@ -102,6 +116,12 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
   const save = async (): Promise<void> => {
     const bridge = window.localdm;
     if (!bridge || busy) return;
+    const regexList = splitList(draft.regex);
+    const regexErrors = validateRuleRegexPatterns(regexList);
+    if (regexErrors.length) {
+      setError(regexErrors.join('；'));
+      return;
+    }
     const payload: DownloadRule = {
       id: draft.id || `rule-${Date.now().toString(36)}`,
       name: draft.name.trim() || t('未命名规则'),
@@ -110,6 +130,7 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
         domains: splitList(draft.domains),
         extensions: splitList(draft.extensions),
         keywords: splitList(draft.keywords),
+        ...(regexList.length ? { regex: regexList } : {}),
         sources: draft.sources,
       },
       action: {
@@ -178,6 +199,60 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
     }));
   };
 
+  const moveRule = async (id: string, direction: -1 | 1): Promise<void> => {
+    const bridge = window.localdm;
+    if (!bridge?.reorderRules || busy) return;
+    const index = rules.findIndex((rule) => rule.id === id);
+    const target = index + direction;
+    if (index < 0 || target < 0 || target >= rules.length) return;
+    const ids = rules.map((rule) => rule.id);
+    [ids[index], ids[target]] = [ids[target], ids[index]];
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await bridge.reorderRules(ids);
+      applyList(next);
+      setMessage('规则顺序已更新（越靠前越先匹配）');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const exportRules = (): void => {
+    const payload = JSON.stringify({ version: 1, rules }, null, 2);
+    const blob = new Blob([payload], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `localdm-rules-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const importRulesFile = async (file: File): Promise<void> => {
+    const bridge = window.localdm;
+    if (!bridge?.saveAllRules) return;
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const raw = JSON.parse(await file.text()) as unknown;
+      const list = Array.isArray(raw) ? raw : (raw as { rules?: unknown })?.rules;
+      const next = await bridge.saveAllRules(Array.isArray(list) ? list : []);
+      applyList(next);
+      setMessage(`已导入 ${next.length} 条规则`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+      if (importInputRef.current) importInputRef.current.value = '';
+    }
+  };
+
   return (
     <DialogShell
       title={t('自动化下载规则')}
@@ -238,6 +313,17 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
               />
             </label>
           </div>
+          <label className="form-field">
+            <span>{t('正则条件（每行一条，不区分大小写，最多 20 条；对 URL + 文件名匹配）')}</span>
+            <textarea
+              className="ldm-input mono"
+              rows={2}
+              value={draft.regex}
+              onChange={(e) => setDraft({ ...draft, regex: e.target.value })}
+              placeholder={'releases/v\\d+\\.\\d+\\.zip\n\\.(iso|img)\\?token='}
+              spellCheck={false}
+            />
+          </label>
 
           <div className="subscriptions-switches">
             {SOURCES.map((source) => (
@@ -316,7 +402,7 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
             </label>
           </div>
           <label className="form-field">
-            <span>{t('备用镜像 URL（每行一个；命中后走 aria2 多源回退）')}</span>
+            <span>{t('备用镜像 URL（每行一个；HTTP 走 Range 健康探测与安全切换，FTP 等协议走 aria2 回退）')}</span>
             <textarea
               className="ldm-input mono"
               rows={2}
@@ -400,11 +486,36 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
         </section>
 
         <section className="ldm-card subscriptions-card">
-          <div className="subscriptions-card-title">
-            {t('已配置规则')} · {rules.length}
+          <div className="subscriptions-card-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span>
+              {t('已配置规则')} · {rules.length}
+            </span>
+            <span className="dir-row" style={{ gap: 6 }}>
+              <AppButton variant="glass" size="sm" icon={<Icon name="download" size={12} />} onClick={exportRules}>
+                导出
+              </AppButton>
+              <AppButton
+                variant="glass"
+                size="sm"
+                icon={<Icon name="folderOpen" size={12} />}
+                onClick={() => importInputRef.current?.click()}
+              >
+                导入
+              </AppButton>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept="application/json,.json"
+                style={{ display: 'none' }}
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  if (file) void importRulesFile(file);
+                }}
+              />
+            </span>
           </div>
           {rules.length === 0 && <div className="ldm-hint">{t('暂无规则')}</div>}
-          {rules.map((rule) => (
+          {rules.map((rule, index) => (
             <div key={rule.id} className="feed-row">
               <div className="feed-main">
                 <div className="feed-name">
@@ -414,6 +525,7 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
                   {rule.match.domains?.length ? `域名 ${rule.match.domains.join(', ')}` : ''}
                   {rule.match.extensions?.length ? ` · 后缀 ${rule.match.extensions.join(', ')}` : ''}
                   {rule.match.keywords?.length ? ` · 关键词 ${rule.match.keywords.join(', ')}` : ''}
+                  {rule.match.regex?.length ? ` · 正则 ${rule.match.regex.join(' | ')}` : ''}
                   {rule.match.sources?.length ? ` · 来源 ${rule.match.sources.join(', ')}` : ''}
                 </div>
                 <div className="feed-meta">
@@ -426,12 +538,41 @@ export function RulesDialog({ onClose, onRulesChanged }: Props) {
                 </div>
               </div>
               <div className="feed-actions">
+                <AppButton variant="quiet" size="sm" disabled={busy || index === 0} onClick={() => void moveRule(rule.id, -1)}>
+                  上移
+                </AppButton>
+                <AppButton variant="quiet" size="sm" disabled={busy || index === rules.length - 1} onClick={() => void moveRule(rule.id, 1)}>
+                  下移
+                </AppButton>
                 <AppButton variant="quiet" size="sm" disabled={busy} onClick={() => setDraft(draftFromRule(rule))}>
                   {t('编辑')}
                 </AppButton>
                 <AppButton variant="quiet" size="sm" tone="danger" disabled={busy} onClick={() => void remove(rule.id)}>
                   {t('删除')}
                 </AppButton>
+              </div>
+            </div>
+          ))}
+        </section>
+
+        <section className="ldm-card subscriptions-card">
+          <div className="subscriptions-card-title" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span>最近命中记录 · {hits.length}</span>
+            <AppButton variant="glass" size="sm" icon={<Icon name="refresh" size={12} />} onClick={reloadHits}>
+              刷新
+            </AppButton>
+          </div>
+          {hits.length === 0 && <div className="ldm-hint">暂无命中记录。命中规则创建任务后会自动记录最近 200 条。</div>}
+          {hits.slice(0, 12).map((hit) => (
+            <div key={hit.id} className="feed-row">
+              <div className="feed-main">
+                <div className="feed-name">
+                  {hit.ruleName || hit.ruleId} · {hit.source}
+                </div>
+                <div className="feed-url mono" style={{ wordBreak: 'break-all' }}>
+                  {hit.filename || hit.url}
+                </div>
+                <div className="feed-meta">{new Date(hit.at).toLocaleString()}</div>
               </div>
             </div>
           ))}

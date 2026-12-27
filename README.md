@@ -3,7 +3,7 @@
 [![CI](https://github.com/taiwanli/LocalDM/actions/workflows/ci.yml/badge.svg)](https://github.com/taiwanli/LocalDM/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**LocalDM** 是一款面向 Windows 的开源多线程下载管理器（当前版本 1.7.0）。  
+**LocalDM** 是一款面向 Windows 的开源多线程下载管理器（当前版本 2.0.0）。  
 基于 Electron + React + TypeScript，自研 Range 分段引擎，可配合可选的 yt-dlp / ffmpeg / aria2c，覆盖直链多线程下载、视频站点下载、FTP/SFTP/WebDAV 协议下载与 BT/磁力任务，并提供下载规则、Webhook、插件、CLI 与 MCP 接口。
 
 > 个人本机使用场景优先设计：打开 → 粘贴链接 → 开始下载。无付费墙、无账号体系。
@@ -17,11 +17,12 @@
 - **外部工具一键管理**：设置中检测 yt-dlp / ffmpeg / aria2c 版本，并可直接下载、更新到用户目录
 - **视频与流媒体**：可选 yt-dlp 解析站点页面；HLS（m3u8）本地合并
 - **BT / 磁力**：可选 aria2c 引擎（设置中开启）；支持 Tracker 订阅抓取与缓存、做种比例/时长、上传限速、文件选择与分片进度
-- **协议与镜像（v1.6.0）**：支持 FTP / FTPS / SFTP / WebDAV / WebDAVS；支持多镜像顺序回退、HTTP 内嵌凭据转 Basic 认证、按站点自定义请求头
-- **下载规则（v1.5.0）**：侧栏“下载规则”可按 URL、来源与大小匹配保存目录、文件名模板、分类、优先级、限速与镜像；支持规则预览
-- **Webhook 通知（v1.7.0）**：任务完成/失败/暂停/取消可投递 HMAC-SHA256 签名的 Webhook；设置页可发送测试事件
-- **插件接口（v1.7.0）**：在用户数据目录放置 `manifest.json` 与 `entry.js` 可监听任务事件并执行通知、复制或移动文件
-- **CLI 与 MCP（v1.7.0）**：内置 `localdm` 命令行与 `localdm-mcp` stdio JSON-RPC 服务，便于脚本和 AI 工具调用
+- **协议与镜像（v1.6.0 / v2.0.0）**：支持 FTP / FTPS / SFTP / WebDAV / WebDAVS；HTTP(S) 任务的镜像改由 Range 引擎做健康探测、自动切换与跨源续传校验（校验器不一致时安全清空重下），FTP 等协议仍由 aria2c 顺序回退；支持 HTTP 内嵌凭据转 Basic 认证、按站点自定义请求头
+- **下载规则（v1.5.0 / v2.0.0）**：侧栏“下载规则”支持正则条件、规则上移/下移排序、导入/导出与最近 200 条命中记录；可按 URL、来源与大小匹配保存目录、文件名模板、分类、优先级、限速与镜像
+- **Webhook 通知（v1.7.0 / v2.0.0）**：任务完成/失败/暂停/取消可投递 HMAC-SHA256 签名的 Webhook；v2.0.0 增加持久化发件箱、指数退避重试（默认 5 次）、手动重放、投递记录清理与密钥轮换即时生效
+- **插件接口（v1.7.0 / v2.0.0）**：v1 `registerHook` 插件保持兼容；新增 `apiVersion: 2` Worker 线程隔离、最小权限声明（`task:read` / `notify` / `copyTo` / `moveTo`）、3 秒超时与运行统计/日志；设置页可启用/停用插件
+- **自动化与任务编排（v2.0.0）**：任务排队支持上移/下移与拖拽重排、批量修改优先级/分类/保存目录（保存目录仅排队任务）、过期任务自动清理；完成后可选安全解压 ZIP（防目录穿越/符号链接/加密/CRC/大小上限）与 ffmpeg 转码 mp4/mp3/m4a
+- **CLI 与 MCP（v1.7.0 / v2.0.0）**：内置 `localdm` 命令行与 `localdm-mcp` stdio JSON-RPC 服务，覆盖状态、任务增删改查、排队重排、批量编辑、等待任务、规则/插件/设置/Webhook 投递管理、清理等
 - **浏览器扩展（MV3）**：右键送入桌面端、资源嗅探、下载接管提示
 - **本地 HTTP API**：默认 `127.0.0.1:37280`，供扩展与本机工具调用
 - **批量与拖拽导入**：拖入链接或 .torrent 文件即可添加；粘贴多行/分享文本自动提取多条链接；重复链接可选询问/跳过/新建副本/覆盖
@@ -140,27 +141,49 @@ npm run cli -- pause <taskId>
 npm run cli -- resume <taskId>
 npm run cli -- retry <taskId>
 npm run cli -- remove <taskId> --delete-files
+npm run cli -- move <taskId> up
+npm run cli -- reorder <taskId> <beforeId>
+npm run cli -- batch --priority 0 --category archive <id...>
+npm run cli -- wait <taskId> --timeout 600
 
-# 规则、插件与设置
+# 规则、插件、设置、Webhook 与清理
 npm run cli -- rules list
 npm run cli -- rules preview https://example.com/video.mp4
 npm run cli -- rules export rules.json
+npm run cli -- rules reorder <id...>
+npm run cli -- rules hits
 npm run cli -- plugins list
-npm run cli -- plugins reload
-npm run cli -- settings
+npm run cli -- plugins enable <id>
+npm run cli -- settings set maxConcurrentTasks=4
+npm run cli -- webhooks list
+npm run cli -- webhooks replay <deliveryId>
 npm run cli -- webhook-test
+npm run cli -- cleanup
 
 # MCP（stdio 按行分隔 JSON-RPC）
 npm run mcp
 ```
 
-MCP 服务提供工具：`localdm_status`、`localdm_list_tasks`、`localdm_get_task`、`localdm_add_task`、`localdm_pause_task`、`localdm_resume_task`、`localdm_retry_task`、`localdm_remove_task`、`localdm_list_rules`、`localdm_preview_rule`、`localdm_save_rule`、`localdm_remove_rule`、`localdm_get_settings`、`localdm_list_plugins`。
+MCP 服务提供工具：`localdm_status`、`localdm_list_tasks`、`localdm_get_task`、`localdm_add_task`、`localdm_pause_task`、`localdm_resume_task`、`localdm_retry_task`、`localdm_remove_task`、`localdm_list_rules`、`localdm_preview_rule`、`localdm_save_rule`、`localdm_remove_rule`、`localdm_get_settings`、`localdm_list_plugins`，以及 v2.0.0 新增的 `localdm_set_plugin_enabled`、`localdm_update_settings`、`localdm_move_task`、`localdm_reorder_task`、`localdm_batch_update_tasks`、`localdm_wait_task`、`localdm_list_webhook_deliveries`、`localdm_replay_webhook_delivery`、`localdm_test_webhook`、`localdm_reorder_rules`、`localdm_list_rule_hits`、`localdm_run_cleanup`。
+
+#### 插件 v2（Worker 隔离）
+
+在 `manifest.json` 声明 `"apiVersion": 2` 与 `permissions`（`task:read`、`notify`、`copyTo`、`moveTo` 的子集）。入口脚本通过 `module.exports = { onTaskCompleted(ctx, host) { host.notify('完成'); return { copyTo: 'D:/Archive' }; } }` 或 `module.exports.onTaskCompleted = ...` 导出钩子；未声明 `task:read` 时 `ctx.task` 只包含 `id` / `filename` / `status`。钩子在独立 Worker 线程 + vm 上下文中运行，3 秒超时会被终止；未声明的动作会被拒绝。
+
+#### v2.0.0 新增 API 与设置
+
+- 任务：`POST /tasks/batch`、`POST /tasks/:id/move`、`POST /tasks/:id/reorder`
+- 规则：`POST /rules/reorder`、`GET /rules/hits`
+- 插件：`POST /plugins/:id/enable`
+- Webhook：`GET /webhooks/deliveries`、`POST /webhooks/deliveries/:id/replay`、`DELETE /webhooks/deliveries/:id`
+- 维护：`POST /maintenance/cleanup`
+- 设置新增：自动解压 ZIP（`postExtractArchive` / `postExtractDir`）、ffmpeg 转码（`postTranscodeEnabled` / `postTranscodeTarget`）、过期清理（`cleanupEnabled` / `cleanupRetentionDays` / `cleanupDeleteFiles`）、BT Tracker 定时刷新（`btTrackerRefreshHours`）
 
 ### 规则、Webhook 与插件
 
-- **下载规则**：侧栏“下载规则”或 `/rules` API 管理。规则字段包括 URL 模式、来源、大小上下限、优先级、保存目录、文件名模板、分类与镜像；模板支持 `{name}`、`{ext}`、`{date}`、`{index}`、`{host}`。
-- **Webhook**：在设置页填写地址与密钥，勾选事件；请求头包含 `X-LocalDM-Event`、`X-LocalDM-Timestamp` 与 `X-LocalDM-Signature`（`HMAC-SHA256(timestamp + "." + body)`）。
-- **插件**：将插件目录放入 `<userData>/LocalDM/plugins/<id>/`，目录名即插件 ID。`manifest.json` 需声明 `hooks`（可选 `onTaskAdded`、`onTaskCompleted`、`onTaskFailed`）以及 `name`、`version`、`entry`（默认 `index.js`，也可以是 `entry.js`）与 `enabled`（默认 `true`）。入口脚本通过 `registerHook('onTaskCompleted', function (ctx) { return { notify: '完成', copyTo: 'D:/Archive' }; })` 注册同步处理函数，可返回 `notify`、`copyTo` 或 `moveTo`。插件在 `node:vm` 受限上下文中同步执行，不能使用 `require`、`process` 或 `fetch`；vm 仅作纵深防御，不保证隔离恶意代码，请只运行可信插件。
+- **下载规则**：侧栏“下载规则”或 `/rules` API 管理。规则字段包括域名、后缀、关键词、正则条件（最多 20 条，不区分大小写，对“URL + 文件名”整体匹配）、来源、大小上下限、优先级、保存目录、文件名模板、分类与镜像；模板支持 `{name}`、`{ext}`、`{date}`、`{index}`、`{host}`。规则按列表顺序匹配第一条启用的规则，可上移/下移、导入导出 JSON，并记录最近 200 条命中历史。
+- **Webhook**：在设置页填写地址与密钥，勾选事件；请求头包含 `X-LocalDM-Event`、`X-LocalDM-Timestamp` 与 `X-LocalDM-Signature`（`HMAC-SHA256(timestamp + "." + body)`）。每次投递先写入 `webhook-outbox.json`，失败按指数退避重试（默认最多 5 次，2 秒起步，上限 5 分钟），重启后保留；签名密钥在每次尝试时读取，修改设置后立即用于后续重试。设置页与 CLI 可查看、重放或删除投递记录。
+- **插件**：将插件目录放入 `<userData>/LocalDM/plugins/<id>/`，目录名即插件 ID。`manifest.json` 需声明 `hooks`（可选 `onTaskAdded`、`onTaskCompleted`、`onTaskFailed`）以及 `name`、`version`、`entry`（默认 `index.js`，也可以是 `entry.js`）与 `enabled`（默认 `true`）。v1 入口脚本通过 `registerHook('onTaskCompleted', function (ctx) { return { notify: '完成', copyTo: 'D:/Archive' }; })` 注册同步处理函数；v2 使用 `module.exports` 导出函数并在 Worker + vm 中执行（见上文“插件 v2”）。插件可在设置页启用/停用，状态保存在 `plugins/.state.json`。
 
 ### 目录结构
 
@@ -187,7 +210,10 @@ resources/bin 可选外部工具（不入库）
 - `subscriptions.json` — RSS / Atom 订阅源与已见条目
 - `api-audit.json` — 本地 API 最近访问审计
 - `rules.json` — 下载规则
+- `rule-hits.json` — 最近 200 条规则命中记录
+- `webhook-outbox.json` — Webhook 投递发件箱与重试历史
 - `plugins/<id>/` — 用户插件目录
+- `plugins/.state.json` — 插件启用/停用状态
 - `tracker-subscription.json` — BT Tracker 订阅缓存
 
 ## 架构概览

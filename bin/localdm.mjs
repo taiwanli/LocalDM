@@ -14,10 +14,18 @@ const HELP = `LocalDM CLI
       --mirror <url>（可重复）  --header "Key: Value"（可重复）
       --bt-select-files <1,3-5>  --seed-ratio <n>  --seed-time <min>  --upload-limit <bytes/s>
   localdm pause|resume|retry|remove <id> [--delete-files]
-  localdm rules [list|preview <url>|add <json>|remove <id>|export <file>|import <file>]
-  localdm plugins [list|reload]
-  localdm settings
-  localdm webhook-test
+  localdm move <id> <up|down>          手动调整排队顺序
+  localdm reorder <id> <before-id>     拖拽式重排：移到目标之前
+  localdm batch [--priority <0|1|2>] [--category <分类>] [--save-dir <dir>] <id...>
+                                       批量编辑任务
+  localdm wait <id> [--timeout <秒>] [--interval <秒>]
+                                       等待任务完成（failed/cancelled 时退出码 2）
+  localdm rules [list|preview <url>|add <json>|remove <id>|reorder <id...>|hits|export <file>|import <file>]
+  localdm plugins [list|reload|enable <id>|disable <id>]
+  localdm settings [get|set key=value ...]
+  localdm webhooks [list|replay <id>|remove <id>|test]
+  localdm cleanup                      立即执行过期任务清理
+  localdm webhook-test                 兼容旧版：发送测试 Webhook
 
 全局选项：
   --port <port>   --token <token>   --json
@@ -30,8 +38,8 @@ function parseArgs(argv) {
   const multi = { mirror: [], header: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--json' || arg === '--paused' || arg === '--delete-files') {
-      flags[arg.slice(2)] = true;
+    if (arg === '--json' || arg === '--paused' || arg === '--delete-files' || arg === '--help' || arg === '-h') {
+      flags[arg.replace(/^-+/, '')] = true;
       continue;
     }
     if (arg.startsWith('--')) {
@@ -81,7 +89,7 @@ function printTask(task) {
 async function main() {
   const { positional, flags, multi } = parseArgs(process.argv.slice(2));
   const command = positional[0] || 'help';
-  if (command === 'help' || command === '--help' || command === '-h') {
+  if (flags.help === true || command === 'help' || command === '--help' || command === '-h') {
     console.log(HELP);
     return;
   }
@@ -159,6 +167,54 @@ async function main() {
       if (!flags.json) console.log(`已删除任务 ${id}`);
       return data;
     }
+    case 'move':
+    case 'reorder': {
+      const id = positional[1];
+      const target = positional[2];
+      if (!id || !target) {
+        throw new Error(command === 'move' ? '用法：localdm move <id> <up|down>' : '用法：localdm reorder <id> <before-id>');
+      }
+      const body = command === 'move' ? { direction: target } : { targetTaskId: target };
+      const data = output(await client.post(`/tasks/${encodeURIComponent(id)}/${command}`, body));
+      if (!flags.json) printTask(data.task);
+      return;
+    }
+    case 'batch': {
+      const ids = positional.slice(1);
+      if (!ids.length) throw new Error('用法：localdm batch [--priority 0|1|2] [--category <分类>] [--save-dir <dir>] <id...>');
+      const patch = {};
+      if (flags.priority !== undefined) patch.priority = Number(flags.priority);
+      if (flags.category !== undefined) patch.category = flags.category;
+      if (flags['save-dir'] !== undefined) patch.saveDir = flags['save-dir'];
+      const data = output(await client.post('/tasks/batch', { ids, patch }));
+      if (!flags.json) console.log(`已更新 ${data.updated} 个任务，跳过 ${data.skipped} 个`);
+      return;
+    }
+    case 'wait': {
+      const id = positional[1];
+      if (!id) throw new Error('用法：localdm wait <id> [--timeout <秒>] [--interval <秒>]');
+      const timeoutSec = Math.max(1, Number(flags.timeout ?? 300));
+      const intervalMs = Math.max(0.2, Number(flags.interval ?? 1)) * 1000;
+      const deadline = Date.now() + timeoutSec * 1000;
+      let last;
+      while (Date.now() <= deadline) {
+        last = output(await client.get(`/tasks/${encodeURIComponent(id)}`)).task;
+        if (!flags.json && last) printTask(last);
+        const settled = last && ['completed', 'failed', 'cancelled', 'paused'].includes(last.status);
+        if (settled) break;
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      }
+      if (!last) throw new Error(`未找到任务 ${id}`);
+      if (last.status === 'completed') return last;
+      if (last.status === 'failed' || last.status === 'cancelled' || last.status === 'paused') {
+        process.exitCode = 2;
+        if (!flags.json) console.error(`任务结束状态：${last.status}${last.error ? `（${last.error}）` : ''}`);
+        return last;
+      }
+      process.exitCode = 3;
+      if (!flags.json) console.error(`等待超时，当前状态：${last.status}`);
+      return last;
+    }
     case 'rules': {
       const sub = positional[1] || 'list';
       if (sub === 'list') {
@@ -197,6 +253,24 @@ async function main() {
         if (!flags.json) console.log(`已删除规则 ${id}`);
         return;
       }
+      if (sub === 'reorder') {
+        const ids = positional.slice(2);
+        if (!ids.length) throw new Error('用法：localdm rules reorder <id...>');
+        const data = output(await client.post('/rules/reorder', { ids }));
+        if (!flags.json) console.log(`已重排 ${data.rules?.length || 0} 条规则`);
+        return;
+      }
+      if (sub === 'hits') {
+        const data = output(await client.get('/rules/hits'));
+        if (!flags.json) {
+          const hits = data.hits || [];
+          if (!hits.length) console.log('暂无规则命中记录。');
+          for (const hit of hits.slice(0, 20)) {
+            console.log(`${hit.at}  ${hit.ruleName || hit.ruleId}  ${hit.filename || hit.url}`);
+          }
+        }
+        return;
+      }
       if (sub === 'export') {
         const file = positional[2];
         if (!file) throw new Error('用法：localdm rules export <file>');
@@ -233,9 +307,36 @@ async function main() {
         if (!flags.json) console.log(`已重载插件：${data.plugins?.length || 0} 个`);
         return;
       }
+      if (sub === 'enable' || sub === 'disable') {
+        const id = positional[2];
+        if (!id) throw new Error(`用法：localdm plugins ${sub} <id>`);
+        const data = output(await client.post(`/plugins/${encodeURIComponent(id)}/enable`, { enabled: sub === 'enable' }));
+        if (!flags.json) console.log(`已${sub === 'enable' ? '启用' : '停用'}插件 ${id}`);
+        return;
+      }
       throw new Error(`未知 plugins 子命令：${sub}`);
     }
     case 'settings': {
+      const sub = positional[1] || 'get';
+      if (sub === 'set') {
+        const assignments = positional.slice(2);
+        if (!assignments.length) throw new Error('用法：localdm settings set key=value [key2=value2 ...]');
+        const partial = {};
+        for (const item of assignments) {
+          const idx = item.indexOf('=');
+          if (idx <= 0) throw new Error(`设置项格式应为 key=value：${item}`);
+          const key = item.slice(0, idx);
+          const raw = item.slice(idx + 1);
+          let value = raw;
+          if (raw === 'true') value = true;
+          else if (raw === 'false') value = false;
+          else if (raw !== '' && !Number.isNaN(Number(raw)) && /^-?\d+(\.\d+)?$/.test(raw)) value = Number(raw);
+          partial[key] = value;
+        }
+        const saved = output(await client.put('/settings', partial));
+        if (!flags.json) console.log('设置已更新。');
+        return;
+      }
       const data = output(await client.get('/settings'));
       if (!flags.json) {
         const s = { ...data.settings };
@@ -244,6 +345,45 @@ async function main() {
         }
         console.log(JSON.stringify(s, null, 2));
       }
+      return;
+    }
+    case 'webhooks': {
+      const sub = positional[1] || 'list';
+      if (sub === 'list') {
+        const data = output(await client.get('/webhooks/deliveries'));
+        if (!flags.json) {
+          const rows = data.deliveries || [];
+          if (!rows.length) console.log('暂无 Webhook 投递记录。');
+          for (const row of rows.slice(0, 20)) {
+            console.log(`${new Date(row.createdAt).toISOString()}  ${row.event}  ${row.status}  attempts=${row.attempts}/${row.maxAttempts}  ${row.filename}${row.lastError ? `  error=${row.lastError}` : ''}`);
+          }
+        }
+        return;
+      }
+      if (sub === 'replay') {
+        const id = positional[2];
+        if (!id) throw new Error('用法：localdm webhooks replay <id>');
+        const data = output(await client.post(`/webhooks/deliveries/${encodeURIComponent(id)}/replay`));
+        if (!flags.json) console.log(`已重新入队 Webhook 投递 ${id}`);
+        return;
+      }
+      if (sub === 'remove') {
+        const id = positional[2];
+        if (!id) throw new Error('用法：localdm webhooks remove <id>');
+        output(await client.del(`/webhooks/deliveries/${encodeURIComponent(id)}`));
+        if (!flags.json) console.log(`已删除 Webhook 记录 ${id}`);
+        return;
+      }
+      if (sub === 'test') {
+        const data = output(await client.post('/webhooks/test'));
+        if (!flags.json) console.log(`Webhook 测试已发送：HTTP ${data.result?.status ?? '?'}`);
+        return;
+      }
+      throw new Error(`未知 webhooks 子命令：${sub}`);
+    }
+    case 'cleanup': {
+      const data = output(await client.post('/maintenance/cleanup'));
+      if (!flags.json) console.log(`清理完成：移除 ${data.result?.removed ?? 0} 个过期任务`);
       return;
     }
     case 'webhook-test': {

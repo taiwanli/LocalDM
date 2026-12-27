@@ -7,7 +7,7 @@
 import readline from 'node:readline';
 import { createClient, LocalDmApiError } from './localdm-client.mjs';
 
-const SERVER_INFO = { name: 'localdm-mcp', version: '1.7.0' };
+const SERVER_INFO = { name: 'localdm-mcp', version: '2.0.0' };
 const client = createClient({
   port: process.env.LOCALDM_PORT,
   token: process.env.LOCALDM_TOKEN,
@@ -130,9 +130,145 @@ const TOOLS = [
   },
   {
     name: 'localdm_list_plugins',
-    description: '列出本地沙箱插件及其状态',
+    description: '列出本地沙箱插件及其状态（API v2 插件含权限与运行统计）',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     handler: async () => (await client.get('/plugins')).plugins,
+  },
+  {
+    name: 'localdm_set_plugin_enabled',
+    description: '启用或停用一个本地插件（不改动插件清单文件）',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string' }, enabled: { type: 'boolean' } },
+      required: ['id', 'enabled'],
+      additionalProperties: false,
+    },
+    handler: async (args) =>
+      (await client.post(`/plugins/${encodeURIComponent(args.id)}/enable`, { enabled: args.enabled })).plugins,
+  },
+  {
+    name: 'localdm_update_settings',
+    description: '更新 LocalDM 设置（只传需要修改的字段；保存前校验站点请求头等）',
+    inputSchema: {
+      type: 'object',
+      properties: { partial: { type: 'object', description: '要更新的设置字段对象' } },
+      required: ['partial'],
+      additionalProperties: false,
+    },
+    handler: async (args) => (await client.put('/settings', args.partial)).settings,
+  },
+  {
+    name: 'localdm_move_task',
+    description: '将排队中的任务上移或下移一位',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string' }, direction: { type: 'string', enum: ['up', 'down'] } },
+      required: ['id', 'direction'],
+      additionalProperties: false,
+    },
+    handler: async (args) =>
+      (await client.post(`/tasks/${encodeURIComponent(args.id)}/move`, { direction: args.direction })).task,
+  },
+  {
+    name: 'localdm_reorder_task',
+    description: '队列拖拽重排：把任务移到目标排队任务之前',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string' }, targetTaskId: { type: 'string' } },
+      required: ['id', 'targetTaskId'],
+      additionalProperties: false,
+    },
+    handler: async (args) =>
+      (await client.post(`/tasks/${encodeURIComponent(args.id)}/reorder`, { targetTaskId: args.targetTaskId })).task,
+  },
+  {
+    name: 'localdm_batch_update_tasks',
+    description: '批量修改任务优先级/分类/保存目录（排队任务才能改保存目录）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ids: { type: 'array', items: { type: 'string' } },
+        priority: { type: 'number' },
+        category: { type: 'string' },
+        saveDir: { type: 'string' },
+      },
+      required: ['ids'],
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const patch = {};
+      if (args.priority !== undefined) patch.priority = args.priority;
+      if (args.category !== undefined) patch.category = args.category;
+      if (args.saveDir !== undefined) patch.saveDir = args.saveDir;
+      return client.post('/tasks/batch', { ids: args.ids, patch });
+    },
+  },
+  {
+    name: 'localdm_wait_task',
+    description: '等待任务完成；失败、取消或超时会返回错误',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        timeoutSec: { type: 'number', description: '最长等待秒数，默认 120' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    handler: async (args) => {
+      const timeoutSec = Math.max(1, Math.min(600, Number(args.timeoutSec ?? 120) || 120));
+      const deadline = Date.now() + timeoutSec * 1000;
+      let last = null;
+      while (Date.now() <= deadline) {
+        last = (await client.get(`/tasks/${encodeURIComponent(args.id)}`)).task;
+        if (last && ['completed', 'failed', 'cancelled', 'paused'].includes(last.status)) break;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      if (!last) throw new Error(`未找到任务 ${args.id}`);
+      if (last.status === 'completed') return last;
+      throw new Error(`任务 ${args.id} 结束状态：${last.status}${last.error ? `（${last.error}）` : ''}`);
+    },
+  },
+  {
+    name: 'localdm_list_webhook_deliveries',
+    description: '查看 Webhook 持久化投递历史（含重试次数与错误）',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: async () => (await client.get('/webhooks/deliveries')).deliveries,
+  },
+  {
+    name: 'localdm_replay_webhook_delivery',
+    description: '手动重放一条 Webhook 投递记录',
+    inputSchema: TASK_ID_SCHEMA,
+    handler: async (args) => (await client.post(`/webhooks/deliveries/${encodeURIComponent(args.id)}/replay`)).delivery,
+  },
+  {
+    name: 'localdm_test_webhook',
+    description: '使用当前设置发送一条测试 Webhook',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: async () => (await client.post('/webhooks/test')).result,
+  },
+  {
+    name: 'localdm_reorder_rules',
+    description: '按给定 ID 顺序重排下载规则（前面的先匹配）',
+    inputSchema: {
+      type: 'object',
+      properties: { ids: { type: 'array', items: { type: 'string' } } },
+      required: ['ids'],
+      additionalProperties: false,
+    },
+    handler: async (args) => (await client.post('/rules/reorder', { ids: args.ids })).rules,
+  },
+  {
+    name: 'localdm_list_rule_hits',
+    description: '查看最近的下载规则命中记录',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: async () => (await client.get('/rules/hits')).hits,
+  },
+  {
+    name: 'localdm_run_cleanup',
+    description: '立即清理超过保留期的已完成/已取消任务',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: async () => (await client.post('/maintenance/cleanup')).result,
   },
 ];
 

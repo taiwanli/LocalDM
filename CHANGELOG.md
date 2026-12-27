@@ -5,6 +5,34 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.0.0] - 2026-12-27
+
+### Added
+- **HTTP 多源可靠性 2.0**：`buildSourceCandidates` 按“上次可用源 → 主 URL → HTTP(S) 镜像”顺序探测；失败自动切换并记录 `activeSourceUrl` / `sourceSwitchCount` / `sourceHistory`；跨源续传校验 ETag、Last-Modified 与总大小，不兼容时清空 `.part` 并改用唯一新文件名重新下载，避免旧字节污染
+- **Tracker 定时刷新**：新增 `btTrackerRefreshHours`（0 关闭，默认 24 小时），独立定时器强制刷新订阅并更新缓存有效期
+- **任务编排**：`DownloadTask` 新增 `queueOrder`；排队任务支持上移/下移、拖拽重排、批量修改优先级/分类/保存目录；新增 `cleanupExpiredTasks` 定期清理过期已完成/已取消任务（可选删除文件，也会删除后处理产物）
+- **后处理**：完成后可选安全解压 `.zip`（手写解析，拒绝加密、ZIP64、符号链接、绝对路径与 `..` 目录穿越、重名条目，校验 CRC32 与大小，默认最多 2000 个文件 / 2 GB，解压前检查磁盘空间）与 ffmpeg 转码 mp4 / mp3 / m4a；结果记录到 `postProcessSteps` 与 `derivedFiles`
+- **Webhook 发件箱**：`webhook-outbox.json` 持久化投递记录，指数退避重试（默认最多 5 次、2s 起步、上限 5 分钟），手动重放/删除，发送时读取当前密钥以支持轮换，任务快照防止后续变更影响事件负载
+- **插件 API v2**：`apiVersion: 2` 在独立 Worker 线程（32 MB 老生代限制、空 env）+ vm 中运行，3 秒超时强制终止；新增 `task:read` / `notify` / `copyTo` / `moveTo` 权限与主线程二次校验；新增运行次数、失败次数、最近错误与日志；支持设置页/CLI/API 启用或停用插件并持久化到 `plugins/.state.json`
+- **规则增强**：匹配条件支持 `regex`（最多 20 条、每条 ≤ 200 字符、不区分大小写）；规则支持重排、导入导出与最近 200 条命中记录（`rule-hits.json`）；规则界面加入正则、上移/下移、导入/导出、命中历史
+- **UI 增强**：任务列表支持排队拖拽/右击上移下移、批量优先级/分类/保存目录；任务详情展示当前下载源、切换历史、后处理步骤与产物；设置页加入后处理、清理、Tracker 刷新、Webhook 投递历史与插件管理
+- **API / CLI / MCP 扩展**：新增 `/tasks/batch`、`/tasks/:id/move`、`/tasks/:id/reorder`、`/rules/hits`、`/rules/reorder`、`/plugins/:id/enable`、`/webhooks/deliveries*`、`/maintenance/cleanup`；CLI 新增 `move`、`reorder`、`batch`、`wait`、`rules reorder|hits`、`plugins enable|disable`、`settings set`、`webhooks list|replay|remove`、`cleanup`；MCP 新增 12 个工具并升级到 2.0.0
+- **设置校验与安全基线**：`siteHeaders` 保存时严格校验并返回具体错误；升级 Electron 44.9.1、Vite 6.4.6 等依赖并通过 `overrides` 修复高危及严重级 npm 漏洞
+
+### Changed
+- HTTP(S) 任务带镜像时改由 RangeEngine 处理健康探测与切换；仅 FTP/FTPS/SFTP/WebDAV 等远程协议继续使用 ProtocolEngine
+- `remove(deleteFiles=true)` 同时删除 `derivedFiles` 中的后处理产物
+- 版本号升至 2.0.0
+
+### Fixed
+- 修复 CLI 顶层 `--help` 被当作缺少参数的选项而报错的问题
+
+### Limitations
+- ZIP 解压仅支持标准单卷 `.zip`（不支持 ZIP64、分卷、加密包）；7z/rar 暂不支持
+- ffmpeg 转码依赖用户已安装或工具管理页下载的 ffmpeg；未在自动化测试中执行真实转码
+- 插件 v2 Worker 隔离降低风险，但仍不是针对恶意代码的强安全沙箱，只应运行可信插件
+- npm audit 仍余 7 个 moderate，均来自 electron-builder 打包工具链的开发依赖；`macOS/Linux 构建与实机验证不在本机范围
+
 ## [1.7.0] - 2026-12-27
 
 ### Added

@@ -29,6 +29,12 @@ export interface ProbeResult {
   contentType: string | null;
 }
 
+export interface SourceSwitchInfo {
+  from: string;
+  to: string;
+  reason: string;
+}
+
 export interface EngineCallbacks {
   onProgress: (
     taskId: string,
@@ -42,6 +48,8 @@ export interface EngineCallbacks {
     info: { effectiveConnections: number; message: string },
   ) => void;
   onPathResolved?: (taskId: string, savePath: string, filename: string) => void;
+  /** Fired after a healthy fallback source is selected for this run. */
+  onSourceSwitch?: (taskId: string, info: SourceSwitchInfo) => void;
 }
 
 export interface EngineOptions {
@@ -244,6 +252,35 @@ export function probeErrorHint(status: number): string {
 
 export function isRateLimitedStatus(status: number): boolean {
   return isLimitedStatus(status);
+}
+
+/** Candidate sources in failover order: preferred last-known-good, primary, then mirrors. */
+export function buildSourceCandidates(
+  task: Pick<DownloadTask, "url" | "mirrorUrls" | "activeSourceUrl">,
+): string[] {
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  const push = (raw: string | undefined): void => {
+    const value = String(raw || "").trim();
+    if (!value || seen.has(value)) return;
+    if (!/^https?:\/\//i.test(value)) return;
+    seen.add(value);
+    candidates.push(value);
+  };
+  // A mirror that already succeeded should be retried first on the next run.
+  if (task.activeSourceUrl && task.activeSourceUrl !== task.url) push(task.activeSourceUrl);
+  push(task.url);
+  for (const mirror of task.mirrorUrls || []) push(mirror);
+  return candidates;
+}
+
+/** Errors that may be fixed by another source; local/disk errors fail fast. */
+export function isSourceFailoverError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!message || /^aborted$/i.test(message)) return false;
+  if (/\[DiskSpace\]|ENOSPC|EACCES|EPERM|EROFS|EISDIR|ENOTDIR|EINVAL/i.test(message)) return false;
+  if (/task already running/i.test(message)) return false;
+  return true;
 }
 
 function buildRequestHeaders(
@@ -473,12 +510,56 @@ export class RangeEngine {
     return this.active.has(taskId);
   }
 
+  /**
+   * Try the last-known-good source, the primary URL and every mirror in order.
+   * Each failed source is followed by a fresh probe; a mirror with a matching size and
+   * validator resumes the existing .part, otherwise runSingle discards stale bytes safely.
+   */
   private async runTask(
     task: DownloadTask,
     callbacks: EngineCallbacks,
     options: EngineOptions,
     isResume: boolean,
   ): Promise<void> {
+    const candidates = buildSourceCandidates(task);
+    const list = candidates.length ? candidates : [task.url];
+    let lastError: unknown = null;
+    let previousSource = list[0] === task.url ? task.url : task.url;
+    for (let index = 0; index < list.length; index += 1) {
+      const sourceUrl = list[index];
+      const failureMessage = lastError ? (lastError instanceof Error ? lastError.message : String(lastError)) : "";
+      const switchFrom = index > 0 ? previousSource : undefined;
+      try {
+        await this.runSingle(task, callbacks, options, index > 0 ? true : isResume, {
+          sourceUrl,
+          ...(switchFrom && switchFrom !== sourceUrl
+            ? { switchFrom, switchReason: failureMessage || "source failed" }
+            : {}),
+        });
+        return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message === "aborted" || /^aborted$/i.test(message)) {
+          callbacks.onStatus(task.id, "paused");
+          return;
+        }
+        lastError = error;
+        previousSource = sourceUrl;
+        if (!isSourceFailoverError(error) || index >= list.length - 1) break;
+      }
+    }
+    const message = lastError instanceof Error ? lastError.message : String(lastError || "download failed");
+    callbacks.onStatus(task.id, "failed", message);
+  }
+
+  private async runSingle(
+    task: DownloadTask,
+    callbacks: EngineCallbacks,
+    options: EngineOptions,
+    isResume: boolean,
+    attempt: { sourceUrl: string; switchFrom?: string; switchReason?: string },
+  ): Promise<void> {
+    const sourceUrl = attempt.sourceUrl || task.url;
     const abort = new AbortController();
     this.active.set(task.id, { taskId: task.id, abort });
     const flushIntervalMs = options.flushIntervalMs ?? 500;
@@ -519,7 +600,7 @@ export class RangeEngine {
       while (!probe) {
         if (abort.signal.aborted) throw new Error("aborted");
         try {
-          probe = await this.probe(task.url, task.headers, abort.signal);
+          probe = await this.probe(sourceUrl, task.headers, abort.signal);
         } catch (error) {
           if (abort.signal.aborted) throw new Error("aborted");
           const message = error instanceof Error ? error.message : String(error);
@@ -536,14 +617,21 @@ export class RangeEngine {
       }
       if (abort.signal.aborted) throw new Error("aborted");
       if (probe.size <= 0 && !probe.acceptRanges) {
-        throw new Error(`[RangeEngine] cannot determine remote size url=${task.url}`);
+        throw new Error(`[RangeEngine] cannot determine remote size url=${sourceUrl}`);
       }
-      const downloadUrlRef = { url: probe.url || task.url };
+      if (attempt.switchFrom && attempt.switchFrom !== sourceUrl) {
+        callbacks.onSourceSwitch?.(task.id, {
+          from: attempt.switchFrom,
+          to: sourceUrl,
+          reason: attempt.switchReason || "source failed",
+        });
+      }
+      const downloadUrlRef = { url: probe.url || sourceUrl };
       const hasAuthHeader = Object.keys(task.headers || {}).some(
         (key) => key.toLowerCase() === "authorization",
       );
       const isHf =
-        /huggingface\.co|hf\.co|cdn-lfs|xet-bridge/i.test(task.url) ||
+        /huggingface\.co|hf\.co|cdn-lfs|xet-bridge/i.test(sourceUrl) ||
         /huggingface\.co|hf\.co|cdn-lfs|xet-bridge/i.test(downloadUrlRef.url);
       // Signed CDNs that bind the first Range policy: each segment should start
       // from the original URL so the edge can re-sign for this exact Range.
@@ -704,7 +792,7 @@ export class RangeEngine {
           await sleepInterruptible(wait);
           // Re-probe original URL for a fresh CDN signature when possible.
           try {
-            const re = await this.probe(task.url, task.headers, runSignal());
+            const re = await this.probe(sourceUrl, task.headers, runSignal());
             if (re.url) downloadUrlRef.url = re.url;
           } catch {
             /* keep last url */
@@ -763,7 +851,7 @@ export class RangeEngine {
             const end = segment.end - 1;
             let response: Response;
             try {
-              const segmentUrl = rangeLockedCdn ? task.url : downloadUrlRef.url;
+              const segmentUrl = rangeLockedCdn ? sourceUrl : downloadUrlRef.url;
               response = await fetch(segmentUrl, {
                 method: "GET",
                 headers: buildRequestHeaders(task.headers, { start, end }),
@@ -973,10 +1061,9 @@ export class RangeEngine {
         handle = null;
       }
       if (message === "aborted" || abort.signal.aborted) {
-        callbacks.onStatus(task.id, "paused");
-      } else {
-        callbacks.onStatus(task.id, "failed", message);
+        throw new Error("aborted");
       }
+      throw error instanceof Error ? error : new Error(message);
     } finally {
       if (handle) await handle.close().catch(() => undefined);
       this.active.delete(task.id);

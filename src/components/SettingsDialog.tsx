@@ -25,7 +25,7 @@ import {
   MEDIA_QUALITY_LABELS,
   UPDATE_CHANNEL_LABELS,
 } from '@shared/types';
-import type { ApiAuditEntry, ProxyTestResult, TaskImportResult } from '@shared/ipc';
+import type { ApiAuditEntry, PluginInfo, ProxyTestResult, TaskImportResult, WebhookDeliveryInfo } from '@shared/ipc';
 import type { ToolInfo, ToolKind, ToolProgress } from '@shared/tools';
 import { TOOL_SETTINGS_KEYS } from '@shared/tools';
 import { buildProxyUrl, parseProxyUrl } from '@shared/proxy';
@@ -127,6 +127,14 @@ export function SettingsDialog({
     useNativeHls: settings.useNativeHls !== false,
     archiveOnComplete: Boolean(settings.archiveOnComplete),
     archiveDir: settings.archiveDir || '',
+    postExtractArchive: Boolean(settings.postExtractArchive),
+    postExtractDir: settings.postExtractDir || '',
+    postTranscodeEnabled: Boolean(settings.postTranscodeEnabled),
+    postTranscodeTarget: settings.postTranscodeTarget || 'mp4',
+    cleanupEnabled: Boolean(settings.cleanupEnabled),
+    cleanupRetentionDays: settings.cleanupRetentionDays ?? 30,
+    cleanupDeleteFiles: Boolean(settings.cleanupDeleteFiles),
+    btTrackerRefreshHours: settings.btTrackerRefreshHours ?? 24,
     afterAllComplete: settings.afterAllComplete || 'none',
     duplicatePolicy: settings.duplicatePolicy || 'ask',
     scheduleEnabled: Boolean(settings.scheduleEnabled),
@@ -145,6 +153,26 @@ export function SettingsDialog({
   const [trackerBusy, setTrackerBusy] = useState(false);
   const [trackerMessage, setTrackerMessage] = useState<string | null>(null);
   const [auditEntries, setAuditEntries] = useState<ApiAuditEntry[] | null>(null);
+  const [webhookDeliveries, setWebhookDeliveries] = useState<WebhookDeliveryInfo[] | null>(null);
+  const [pluginList, setPluginList] = useState<PluginInfo[] | null>(null);
+  const [automationBusy, setAutomationBusy] = useState<string | null>(null);
+  const [automationMessage, setAutomationMessage] = useState<string | null>(null);
+
+  const reloadWebhookDeliveries = () => {
+    if (!window.localdm?.listWebhookDeliveries) return;
+    void window.localdm
+      .listWebhookDeliveries()
+      .then((rows) => setWebhookDeliveries(rows))
+      .catch(() => setWebhookDeliveries([]));
+  };
+
+  const reloadPlugins = () => {
+    if (!window.localdm?.listPlugins) return;
+    void window.localdm
+      .listPlugins()
+      .then((rows) => setPluginList(rows))
+      .catch(() => setPluginList([]));
+  };
 
   const proxyDisplay = useMemo(
     () =>
@@ -171,6 +199,12 @@ export function SettingsDialog({
       .then((entries) => setAuditEntries(entries))
       .catch(() => setAuditEntries([]));
   }, [panel, auditEntries]);
+
+  useEffect(() => {
+    if (panel !== 'system') return;
+    reloadWebhookDeliveries();
+    reloadPlugins();
+  }, [panel]);
 
   const handleSubmit = async () => {
     setSaving(true);
@@ -230,6 +264,14 @@ export function SettingsDialog({
         useNativeHls: draft.useNativeHls,
         archiveOnComplete: draft.archiveOnComplete,
         archiveDir: draft.archiveDir.trim(),
+        postExtractArchive: Boolean(draft.postExtractArchive),
+        postExtractDir: (draft.postExtractDir || '').trim(),
+        postTranscodeEnabled: Boolean(draft.postTranscodeEnabled),
+        postTranscodeTarget: draft.postTranscodeTarget || 'mp4',
+        cleanupEnabled: Boolean(draft.cleanupEnabled),
+        cleanupRetentionDays: clampInt(Number(draft.cleanupRetentionDays) || 30, 1, 3650, 30),
+        cleanupDeleteFiles: Boolean(draft.cleanupDeleteFiles),
+        btTrackerRefreshHours: clampInt(Number(draft.btTrackerRefreshHours ?? 24) || 0, 0, 168, 24),
         afterAllComplete: draft.afterAllComplete || 'none',
         duplicatePolicy: draft.duplicatePolicy || 'ask',
         scheduleEnabled: draft.scheduleEnabled,
@@ -403,6 +445,122 @@ export function SettingsDialog({
                       )}
                     </div>
                   )}
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.postExtractArchive)}
+                      onChange={(event) => update('postExtractArchive', event.target.checked)}
+                    />
+                    <span>
+                      完成后自动解压 .zip
+                      <em>（zip-slip / 符号链接 / 加密包防护，默认解压到同级「.extracted」目录）</em>
+                    </span>
+                  </label>
+                  {draft.postExtractArchive && (
+                    <div className="dir-row">
+                      <input
+                        className="input mono"
+                        value={draft.postExtractDir || ''}
+                        onChange={(event) => update('postExtractDir', event.target.value)}
+                        placeholder="留空=压缩包所在目录；可填统一解压根目录"
+                        spellCheck={false}
+                      />
+                      {onChooseDirectory && (
+                        <AppButton
+                          variant="glass"
+                          size="md"
+                          icon={<Icon name="folderOpen" size={14} />}
+                          onClick={() => {
+                            void onChooseDirectory().then((dir) => {
+                              if (dir) update('postExtractDir', dir);
+                            });
+                          }}
+                        >
+                          浏览…
+                        </AppButton>
+                      )}
+                    </div>
+                  )}
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.postTranscodeEnabled)}
+                      onChange={(event) => update('postTranscodeEnabled', event.target.checked)}
+                    />
+                    <span>
+                      完成后用 ffmpeg 转码 / 提取音频
+                      <em>（输出为同目录「.converted」文件，原始文件保留）</em>
+                    </span>
+                  </label>
+                  {draft.postTranscodeEnabled && (
+                    <label className="field">
+                      <span>转码目标</span>
+                      <select
+                        className="input"
+                        value={draft.postTranscodeTarget || 'mp4'}
+                        onChange={(event) =>
+                          update('postTranscodeTarget', event.target.value as AppSettings['postTranscodeTarget'])
+                        }
+                      >
+                        <option value="mp4">视频 → MP4（H.264 + AAC）</option>
+                        <option value="mp3">提取音频 → MP3</option>
+                        <option value="m4a">提取音频 → M4A（AAC）</option>
+                      </select>
+                    </label>
+                  )}
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.cleanupEnabled)}
+                      onChange={(event) => update('cleanupEnabled', event.target.checked)}
+                    />
+                    <span>
+                      自动清理超过保留期的已完成/已取消任务
+                      <em>（每小时检查一次；仅按任务记录时间，不影响活跃任务）</em>
+                    </span>
+                  </label>
+                  <div className="grid-2">
+                    <label className="field">
+                      <span>任务保留期（天）</span>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={1}
+                        max={3650}
+                        value={draft.cleanupRetentionDays ?? 30}
+                        onChange={(event) => update('cleanupRetentionDays', Number(event.target.value))}
+                      />
+                    </label>
+                    <label className="check" style={{ alignSelf: 'end', marginBottom: 8 }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draft.cleanupDeleteFiles)}
+                        onChange={(event) => update('cleanupDeleteFiles', event.target.checked)}
+                      />
+                      <span>清理任务时同时删除成品文件与后处理产物</span>
+                    </label>
+                  </div>
+                  <div className="dir-row">
+                    <AppButton
+                      variant="glass"
+                      size="sm"
+                      loading={automationBusy === 'cleanup'}
+                      onClick={() => {
+                        if (!window.localdm?.runCleanup) return;
+                        setAutomationBusy('cleanup');
+                        setMessage(null);
+                        window.localdm
+                          .runCleanup()
+                          .then((res) =>
+                            setMessage(`已清理 ${res.removed} 个过期任务（保留期 ${res.retentionDays} 天，删除文件 ${res.deletedFiles} 个）`),
+                          )
+                          .catch((err: unknown) => setMessage(err instanceof Error ? err.message : String(err)))
+                          .finally(() => setAutomationBusy(null));
+                      }}
+                    >
+                      立即清理过期任务
+                    </AppButton>
+                  </div>
                   <label className="field">
                     <span>全部任务结束后的动作</span>
                     <select
@@ -914,7 +1072,7 @@ export function SettingsDialog({
                         style={{ height: 'auto', minHeight: 88, paddingTop: 8, resize: 'vertical' }}
                       />
                       <span className="field-hint">
-                        精确域名优先于 *. 通配子域；Cookie/Referer/User-Agent 等会随任务请求发送，保存时会过滤无效或受限请求头（如 Host、Content-Length）。含凭据的 http(s) 链接会自动转为 Basic Authorization，不把密码留在任务 URL 里。
+                        精确域名优先于 *. 通配子域；Cookie/Referer/User-Agent 等会随任务请求发送。保存前会严格校验 JSON 与受限请求头（Host、Content-Length 等），格式错误会直接报错并拒绝保存。含凭据的 http(s) 链接会自动转为 Basic Authorization，不把密码留在任务 URL 里。
                       </span>
                     </label>
                     <label className="field">
@@ -1003,7 +1161,7 @@ export function SettingsDialog({
                         spellCheck={false}
                       />
                       <span className="field-hint">
-                        缓存 24 小时自动刷新，也可立即更新；仅接受 udp/http/https/ws/wss tracker，最多 200 条。
+                        缓存按下方刷新间隔自动更新，也可立即更新；仅接受 udp/http/https/ws/wss tracker，最多 200 条。
                       </span>
                     </label>
                     <div className="field">
@@ -1032,6 +1190,20 @@ export function SettingsDialog({
                       {trackerMessage && <span className="field-hint">{trackerMessage}</span>}
                     </div>
                   </div>
+                  <label className="field">
+                    <span>Tracker 订阅定时刷新间隔（小时，0=仅手动）</span>
+                    <input
+                      className="input mono"
+                      type="number"
+                      min={0}
+                      max={168}
+                      value={draft.btTrackerRefreshHours ?? 24}
+                      onChange={(event) => update('btTrackerRefreshHours', Number(event.target.value))}
+                    />
+                    <span className="field-hint">
+                      独立定时器按此间隔强制刷新订阅并更新 aria2 的 BT tracker 列表，默认 24 小时。
+                    </span>
+                  </label>
                   <div className="grid-2">
                     <label className="field">
                       <span>默认做种比例（0=不限）</span>
@@ -1337,7 +1509,138 @@ export function SettingsDialog({
                     <span>启用本地沙箱插件（保存设置后生效）</span>
                   </label>
                   <div className="field-hint">
-                    插件目录位于应用数据目录的 plugins 子目录；插件在受限 vm 上下文运行，仅可返回 notify / copyTo / moveTo 动作。
+                    插件目录位于应用数据目录的 plugins 子目录。API v1 插件在受限 vm 上下文运行；API v2 插件在独立 worker 线程运行（32MB 堆、3 秒超时强制终止），并按 manifest.permissions 授予 task:read / notify / copyTo / moveTo 权限。
+                  </div>
+
+                  <div className="field">
+                    <div className="dir-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span>Webhook 投递历史（持久化 Outbox · 指数退避重试）</span>
+                      <AppButton variant="glass" size="sm" icon={<Icon name="refresh" size={13} />} onClick={reloadWebhookDeliveries}>
+                        刷新
+                      </AppButton>
+                    </div>
+                    {automationMessage && <span className="field-hint">{automationMessage}</span>}
+                    {webhookDeliveries === null ? (
+                      <span className="field-hint">加载中…</span>
+                    ) : webhookDeliveries.length === 0 ? (
+                      <span className="field-hint">暂无投递记录。保存 Webhook 地址并触发任务事件后，这里会记录每次投递与重试。</span>
+                    ) : (
+                      <div className="audit-list" style={{ maxHeight: 180, overflowY: 'auto' }}>
+                        {webhookDeliveries.slice(0, 30).map((row) => (
+                          <div key={row.id} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0' }}>
+                            <span className="mono" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              [{row.event}] {row.filename || row.taskId} · {row.status} · {row.attempts}/{row.maxAttempts}
+                              {row.lastStatusCode ? ` · HTTP ${row.lastStatusCode}` : ''}
+                              {row.lastError ? ` · ${row.lastError}` : ''}
+                            </span>
+                            <AppButton
+                              variant="glass"
+                              size="sm"
+                              disabled={automationBusy === row.id}
+                              onClick={() => {
+                                if (!window.localdm?.replayWebhookDelivery) return;
+                                setAutomationBusy(row.id);
+                                setAutomationMessage(null);
+                                window.localdm
+                                  .replayWebhookDelivery(row.id)
+                                  .then(() => {
+                                    setAutomationMessage('已重新入队，稍后自动刷新状态');
+                                    setTimeout(reloadWebhookDeliveries, 1200);
+                                  })
+                                  .catch((err: unknown) => setAutomationMessage(err instanceof Error ? err.message : String(err)))
+                                  .finally(() => setAutomationBusy(null));
+                              }}
+                            >
+                              重放
+                            </AppButton>
+                            <AppButton
+                              variant="glass"
+                              size="sm"
+                              onClick={() => {
+                                if (!window.localdm?.removeWebhookDelivery) return;
+                                void window.localdm.removeWebhookDelivery(row.id).then(reloadWebhookDeliveries);
+                              }}
+                            >
+                              删除
+                            </AppButton>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="field">
+                    <div className="dir-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span>插件管理（{pluginList?.length ?? 0}）</span>
+                      <div className="dir-row">
+                        <AppButton
+                          variant="glass"
+                          size="sm"
+                          icon={<Icon name="refresh" size={13} />}
+                          onClick={() => {
+                            if (!window.localdm?.reloadPlugins) return;
+                            void window.localdm.reloadPlugins().then(setPluginList);
+                          }}
+                        >
+                          重载
+                        </AppButton>
+                        <AppButton
+                          variant="glass"
+                          size="sm"
+                          icon={<Icon name="folderOpen" size={13} />}
+                          onClick={() => void window.localdm?.openPluginsDir?.()}
+                        >
+                          打开插件目录
+                        </AppButton>
+                      </div>
+                    </div>
+                    {pluginList === null ? (
+                      <span className="field-hint">加载中…</span>
+                    ) : pluginList.length === 0 ? (
+                      <span className="field-hint">未安装插件。在 plugins 目录按 README 示例放入 manifest.json 与入口脚本即可。</span>
+                    ) : (
+                      <div className="audit-list" style={{ maxHeight: 200, overflowY: 'auto' }}>
+                        {pluginList.map((plugin) => (
+                          <div key={plugin.id} style={{ padding: '6px 0', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <label className="check" style={{ flex: 1, margin: 0 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={plugin.enabled}
+                                  disabled={Boolean(plugin.error) || automationBusy === `plugin:${plugin.id}`}
+                                  onChange={(event) => {
+                                    if (!window.localdm?.setPluginEnabled) return;
+                                    setAutomationBusy(`plugin:${plugin.id}`);
+                                    void window.localdm
+                                      .setPluginEnabled(plugin.id, event.target.checked)
+                                      .then((rows) => setPluginList(rows))
+                                      .catch((err: unknown) => setAutomationMessage(err instanceof Error ? err.message : String(err)))
+                                      .finally(() => setAutomationBusy(null));
+                                  }}
+                                />
+                                <span>
+                                  <strong>{plugin.name}</strong> v{plugin.version} · API v{plugin.apiVersion ?? 1}
+                                  {plugin.permissions?.length ? ` · ${plugin.permissions.join(', ')}` : ''}
+                                </span>
+                              </label>
+                              <span className="field-hint" style={{ margin: 0 }}>
+                                运行 {plugin.runCount ?? 0} · 失败 {plugin.failureCount ?? 0}
+                              </span>
+                            </div>
+                            {(plugin.error || plugin.lastError) && (
+                              <div className="field-hint" style={{ color: 'var(--danger, #f87171)' }}>
+                                {plugin.error || plugin.lastError}
+                              </div>
+                            )}
+                            {plugin.logs?.length ? (
+                              <div className="mono" style={{ fontSize: 11, opacity: 0.7, whiteSpace: 'pre-wrap' }}>
+                                {plugin.logs.slice(-3).join('\n')}
+                              </div>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </section>
 

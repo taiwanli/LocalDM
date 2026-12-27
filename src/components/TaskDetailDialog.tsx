@@ -112,6 +112,24 @@ export function TaskDetailDialog({
       }
     >
       <div className="task-url mono" title={task.url}>{task.url}</div>
+      {(task.activeSourceUrl && task.activeSourceUrl !== task.url) || (task.sourceSwitchCount || 0) > 0 ? (
+        <div className="hash-box" style={{ marginTop: 8 }}>
+          <div className="hash-head">
+            <span className="k">下载源与自动切换记录</span>
+            <span className="hash-state">切换 {task.sourceSwitchCount || 0} 次</span>
+          </div>
+          <div className="hash-val mono" style={{ wordBreak: 'break-all' }}>
+            当前源：{task.activeSourceUrl || task.url}
+          </div>
+          {(task.sourceHistory || []).slice(-5).reverse().map((item, index) => (
+            <div key={`${item.at}-${index}`} className="hash-expect" style={{ wordBreak: 'break-all' }}>
+              <span>
+                {new Date(item.at).toLocaleString()} · {item.reason} · {item.from} → {item.to}
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       <SegmentedControl
         className="task-tabs"
@@ -495,6 +513,27 @@ export function TaskDetailDialog({
             <div className="limit-hint mono" style={{ marginTop: 8 }}>
               目录：{task.savePath}
             </div>
+            {task.postProcessSteps?.length ? (
+              <div className="hash-box" style={{ marginTop: 10 }}>
+                <div className="hash-head">
+                  <span className="k">后处理记录</span>
+                </div>
+                {task.postProcessSteps.map((step, index) => (
+                  <div key={`${step.at}-${index}`} className="hash-expect" style={{ display: 'block', wordBreak: 'break-all' }}>
+                    <span className="mono">[{step.kind}] {step.status} · {step.detail}</span>
+                    {step.output ? <div className="hash-val mono">{step.output}</div> : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {task.derivedFiles?.length ? (
+              <div className="limit-hint mono" style={{ marginTop: 8 }}>
+                后处理产物：
+                {task.derivedFiles.map((file) => (
+                  <div key={file} style={{ wordBreak: 'break-all' }}>{file}</div>
+                ))}
+              </div>
+            ) : null}
             <div className="limit-hint mono">
               任务日志：logs/tasks/{task.id}.log（UserData/LocalDM 下）
             </div>

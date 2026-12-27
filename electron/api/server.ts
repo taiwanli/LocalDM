@@ -35,6 +35,13 @@ export interface LocalApiTaskHandlers {
   resume: (id: string) => Promise<void>;
   retry?: (id: string) => Promise<unknown>;
   remove: (id: string, deleteFiles: boolean) => Promise<void>;
+  /** Queue reordering (queued tasks only). */
+  move?: (id: string, direction: 'up' | 'down') => unknown;
+  reorder?: (id: string, targetTaskId: string) => unknown;
+  batch?: (
+    ids: string[],
+    patch: { priority?: 0 | 1 | 2; category?: string; saveDir?: string },
+  ) => unknown;
 }
 
 export interface LocalApiSettingsHandlers {
@@ -72,14 +79,25 @@ export interface LocalApiDeps {
     remove: (id: string) => boolean;
     saveAll: (rules: unknown) => unknown;
     preview: (url: string, source?: string) => unknown;
+    reorder?: (ids: string[]) => unknown;
+    listHits?: () => unknown[];
   };
-  /** Local sandboxed plugins list/reload. */
+  /** Local sandboxed plugins list/reload/enable. */
   plugins?: {
     list: () => unknown[];
     reload: () => unknown[];
+    setEnabled?: (id: string, enabled: boolean) => unknown;
   };
   /** Dispatch a test webhook (resolves with delivery result). */
   testWebhook?: () => Promise<unknown>;
+  /** Persistent webhook delivery history/replay. */
+  webhooks?: {
+    list: () => unknown[];
+    replay: (id: string) => unknown;
+    remove: (id: string) => boolean;
+  };
+  /** Expired task cleanup. */
+  cleanup?: () => Promise<unknown> | unknown;
 }
 
 const MEDIA_QUALITIES = new Set(['best', '2160', '1440', '1080', '720', '480', 'audio']);
@@ -347,6 +365,75 @@ export class LocalApiServer {
       return;
     }
 
+    if (pathname === '/tasks/batch' && method === 'POST') {
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      if (!this.deps.tasks.batch) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      try {
+        const body = JSON.parse((await this.readBody(req)) || '{}') as Record<string, unknown>;
+        const ids = Array.isArray(body.ids) ? body.ids.filter((id): id is string => typeof id === 'string') : [];
+        const rawPatch = (body.patch && typeof body.patch === 'object' ? body.patch : body) as Record<string, unknown>;
+        const patch: { priority?: 0 | 1 | 2; category?: string; saveDir?: string } = {};
+        if (rawPatch.priority !== undefined) {
+          const priority = parseOptionalPriority(rawPatch.priority);
+          if (priority === undefined) throw new Error('invalid priority');
+          patch.priority = priority;
+        }
+        if (rawPatch.category !== undefined) patch.category = String(rawPatch.category);
+        if (rawPatch.saveDir !== undefined) patch.saveDir = String(rawPatch.saveDir);
+        const result = await this.deps.tasks.batch(ids, patch);
+        this.json(res, 200, { ok: true, ...(result as Record<string, unknown>) });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.json(res, 400, { ok: false, error: message });
+      }
+      return;
+    }
+
+    const queueActionMatch = pathname.match(/^\/tasks\/([^/]+)\/(move|reorder)$/);
+    if (queueActionMatch && method === 'POST') {
+      const taskId = safeDecode(queueActionMatch[1]);
+      if (taskId === null) {
+        this.json(res, 400, { ok: false, error: 'bad_request' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      try {
+        const body = JSON.parse((await this.readBody(req)) || '{}') as Record<string, unknown>;
+        if (queueActionMatch[2] === 'move') {
+          if (!this.deps.tasks.move) {
+            this.json(res, 404, { ok: false, error: 'not_implemented' });
+            return;
+          }
+          const direction = String(body.direction || '');
+          if (direction !== 'up' && direction !== 'down') throw new Error('direction must be up or down');
+          const task = await this.deps.tasks.move(taskId, direction);
+          this.json(res, 200, { ok: true, task });
+        } else {
+          if (!this.deps.tasks.reorder) {
+            this.json(res, 404, { ok: false, error: 'not_implemented' });
+            return;
+          }
+          const targetTaskId = String(body.targetTaskId || '');
+          if (!targetTaskId) throw new Error('targetTaskId is required');
+          const task = await this.deps.tasks.reorder(taskId, targetTaskId);
+          this.json(res, 200, { ok: true, task });
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.json(res, 400, { ok: false, error: message });
+      }
+      return;
+    }
+
     const taskMatch = pathname.match(/^\/tasks\/([^/]+)$/);
     if (taskMatch) {
       const taskId = safeDecode(taskMatch[1]);
@@ -534,6 +621,40 @@ export class LocalApiServer {
       }
     }
 
+    if (pathname === '/rules/hits' && method === 'GET') {
+      if (!this.deps.rules?.listHits) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      this.json(res, 200, { ok: true, hits: this.deps.rules.listHits() });
+      return;
+    }
+
+    if (pathname === '/rules/reorder' && method === 'POST') {
+      if (!this.deps.rules?.reorder) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      try {
+        const body = JSON.parse((await this.readBody(req)) || '{}') as { ids?: unknown };
+        const ids = Array.isArray(body.ids) ? body.ids.filter((id): id is string => typeof id === 'string') : [];
+        if (!ids.length) throw new Error('ids is required');
+        this.json(res, 200, { ok: true, rules: this.deps.rules.reorder(ids) });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.json(res, 400, { ok: false, error: message });
+      }
+      return;
+    }
+
     const ruleMatch = pathname.match(/^\/rules\/([^/]+)$/);
     if (ruleMatch && method === 'DELETE') {
       if (!this.deps.rules) {
@@ -571,6 +692,97 @@ export class LocalApiServer {
         this.json(res, 200, { ok: true, plugins: this.deps.plugins.reload() });
         return;
       }
+    }
+
+    const pluginEnableMatch = pathname.match(/^\/plugins\/([^/]+)\/enable$/);
+    if (pluginEnableMatch && method === 'POST') {
+      if (!this.deps.plugins?.setEnabled) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      const id = safeDecode(pluginEnableMatch[1]);
+      if (id === null) {
+        this.json(res, 400, { ok: false, error: 'bad_request' });
+        return;
+      }
+      try {
+        const body = JSON.parse((await this.readBody(req)) || '{}') as Record<string, unknown>;
+        const enabled = parseOptionalBool(body.enabled);
+        if (enabled === undefined) throw new Error('enabled must be boolean');
+        const plugins = this.deps.plugins.setEnabled(id, enabled);
+        this.json(res, 200, { ok: true, plugins });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.json(res, 400, { ok: false, error: message });
+      }
+      return;
+    }
+
+    if (pathname === '/webhooks/deliveries' && method === 'GET') {
+      if (!this.deps.webhooks) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      this.json(res, 200, { ok: true, deliveries: this.deps.webhooks.list() });
+      return;
+    }
+
+    const webhookDeliveryMatch = pathname.match(/^\/webhooks\/deliveries\/([^/]+)(?:\/(replay))?$/);
+    if (webhookDeliveryMatch) {
+      if (!this.deps.webhooks) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      const id = safeDecode(webhookDeliveryMatch[1]);
+      if (id === null) {
+        this.json(res, 400, { ok: false, error: 'bad_request' });
+        return;
+      }
+      if (method === 'POST' && webhookDeliveryMatch[2] === 'replay') {
+        const delivery = this.deps.webhooks.replay(id);
+        if (!delivery) {
+          this.json(res, 404, { ok: false, error: 'delivery_not_found' });
+          return;
+        }
+        this.json(res, 200, { ok: true, delivery });
+        return;
+      }
+      if (method === 'DELETE') {
+        const removed = this.deps.webhooks.remove(id);
+        this.json(res, removed ? 200 : 404, { ok: removed, error: removed ? undefined : 'delivery_not_found' });
+        return;
+      }
+    }
+
+    if (pathname === '/maintenance/cleanup' && method === 'POST') {
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      if (!this.deps.cleanup) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      try {
+        const result = await this.deps.cleanup();
+        this.json(res, 200, { ok: true, result });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.json(res, 400, { ok: false, error: message });
+      }
+      return;
     }
 
     if (pathname === '/webhooks/test' && method === 'POST') {

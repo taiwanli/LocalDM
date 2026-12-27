@@ -4,7 +4,10 @@ import type { ToolInfo, ToolKind, ToolProgress } from '../shared/tools';
 import type {
   AddTaskOptions,
   ApiAuditEntry,
+  BatchUpdatePatch,
+  BatchUpdateResult,
   BootstrapPayload,
+  CleanupResult,
   DuplicateCheckResult,
   DuplicateGroup,
   FeedCheckResult,
@@ -19,8 +22,9 @@ import type {
   UpdateDownloadResult,
   UpdateInfo,
   UpdateProgress,
+  WebhookDeliveryInfo,
 } from '../shared/ipc';
-import type { DownloadRule, RuleResolution, RuleSource } from '../shared/rules';
+import type { DownloadRule, RuleHit, RuleResolution, RuleSource } from '../shared/rules';
 
 const api: LocalDmBridge = {
   getBootstrap: () => ipcRenderer.invoke('app:getBootstrap') as Promise<BootstrapPayload>,
@@ -65,6 +69,12 @@ const api: LocalDmBridge = {
     ipcRenderer.invoke('tasks:setMediaQuality', taskId, quality) as Promise<DownloadTask>,
   setTaskPriority: (taskId: string, priority: TaskPriority) =>
     ipcRenderer.invoke('tasks:setPriority', taskId, priority) as Promise<DownloadTask>,
+  moveTaskInQueue: (taskId: string, direction: 'up' | 'down') =>
+    ipcRenderer.invoke('tasks:moveQueue', taskId, direction) as Promise<DownloadTask>,
+  reorderQueueTask: (taskId: string, targetTaskId: string) =>
+    ipcRenderer.invoke('tasks:reorderQueue', taskId, targetTaskId) as Promise<DownloadTask>,
+  batchUpdateTasks: (ids: string[], patch: BatchUpdatePatch) =>
+    ipcRenderer.invoke('tasks:batchUpdate', ids, patch) as Promise<BatchUpdateResult>,
   removeTask: (taskId: string, deleteFiles: boolean) =>
     ipcRenderer.invoke('tasks:remove', taskId, deleteFiles) as Promise<void>,
   checkTools: () => ipcRenderer.invoke('tools:list') as Promise<ToolInfo[]>,
@@ -139,11 +149,23 @@ const api: LocalDmBridge = {
   removeRule: (id: string) => ipcRenderer.invoke('rules:remove', id) as Promise<boolean>,
   saveAllRules: (rules: DownloadRule[]) =>
     ipcRenderer.invoke('rules:saveAll', rules) as Promise<DownloadRule[]>,
+  reorderRules: (ids: string[]) =>
+    ipcRenderer.invoke('rules:reorder', ids) as Promise<DownloadRule[]>,
+  listRuleHits: () => ipcRenderer.invoke('rules:listHits') as Promise<RuleHit[]>,
   previewRule: (url: string, source?: RuleSource) =>
     ipcRenderer.invoke('rules:preview', url, source) as Promise<RuleResolution>,
   listPlugins: () => ipcRenderer.invoke('plugins:list') as Promise<PluginInfo[]>,
   reloadPlugins: () => ipcRenderer.invoke('plugins:reload') as Promise<PluginInfo[]>,
+  setPluginEnabled: (id: string, enabled: boolean) =>
+    ipcRenderer.invoke('plugins:setEnabled', id, enabled) as Promise<PluginInfo[]>,
   openPluginsDir: () => ipcRenderer.invoke('plugins:openDir') as Promise<void>,
+  listWebhookDeliveries: () =>
+    ipcRenderer.invoke('webhooks:list') as Promise<WebhookDeliveryInfo[]>,
+  replayWebhookDelivery: (id: string) =>
+    ipcRenderer.invoke('webhooks:replay', id) as Promise<WebhookDeliveryInfo | null>,
+  removeWebhookDelivery: (id: string) =>
+    ipcRenderer.invoke('webhooks:remove', id) as Promise<boolean>,
+  runCleanup: () => ipcRenderer.invoke('maintenance:cleanup') as Promise<CleanupResult>,
   updateTrackerSubscription: () =>
     ipcRenderer.invoke('bt:updateTrackers') as Promise<{
       url: string;

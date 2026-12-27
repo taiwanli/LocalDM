@@ -480,6 +480,17 @@ export default function App() {
           onSetPriority={(id, priority) => {
             void handleSetPriority(id, priority);
           }}
+          onMoveQueue={(id, direction) => {
+            void window.localdm?.moveTaskInQueue(id, direction).then(() => refreshTasks());
+          }}
+          onReorderQueue={(id, targetId) => {
+            void window.localdm?.reorderQueueTask(id, targetId).then(() => refreshTasks());
+          }}
+          onBatchUpdate={async (ids, patch) => {
+            const result = await window.localdm?.batchUpdateTasks(ids, patch);
+            await refreshTasks();
+            return result;
+          }}
           onRequestDelete={(ids) => setDeleteTargets(ids)}
           page={safePage}
           pageCount={pageCount}

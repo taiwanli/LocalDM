@@ -23,6 +23,8 @@ export interface DownloadRuleMatch {
   domains?: string[];
   extensions?: string[];
   keywords?: string[];
+  /** Regular expressions tested (case-insensitive) against "url filename". */
+  regex?: string[];
   sources?: RuleSource[];
   minSizeBytes?: number;
   maxSizeBytes?: number;
@@ -37,7 +39,7 @@ export interface DownloadRuleAction {
   priority?: TaskPriority;
   speedLimitBps?: number;
   startPaused?: boolean;
-  /** Validated fallback mirror URLs, tried when the primary URL fails (protocol/aria2 route). */
+  /** Validated fallback mirror URLs, tried when the primary URL fails (HTTP Range or protocol engine). */
   mirrors?: string[];
 }
 
@@ -54,6 +56,17 @@ export interface RuleQuery {
   filename?: string;
   source?: RuleSource;
   sizeBytes?: number | null;
+}
+
+export interface RuleHit {
+  id: string;
+  at: string;
+  ruleId: string;
+  ruleName: string;
+  url: string;
+  filename: string;
+  source: string;
+  taskId?: string;
 }
 
 export interface RuleResolution {
@@ -147,6 +160,18 @@ export function normalizeRule(raw: unknown, index = 0): DownloadRule | null {
     .map((item) => item.replace(/^\./, '').toLowerCase())
     .filter((item) => /^[a-z0-9]{1,12}$/.test(item));
   const keywords = stringList(matchRaw.keywords).map((item) => item.toLowerCase());
+  const regex: string[] = [];
+  for (const pattern of stringList(matchRaw.regex)) {
+    if (pattern.length > 200) continue;
+    try {
+      // Validate by compiling once; matching compiles per query to stay pure.
+      new RegExp(pattern, 'i');
+      regex.push(pattern);
+    } catch {
+      /* invalid pattern is ignored */
+    }
+    if (regex.length >= 20) break;
+  }
   const sources = stringList(matchRaw.sources).filter((item): item is RuleSource =>
     (RULE_SOURCES as string[]).includes(item),
   );
@@ -184,8 +209,8 @@ export function normalizeRule(raw: unknown, index = 0): DownloadRule | null {
       ? input.name.trim().slice(0, 80)
       : `规则 ${index + 1}`;
   const hasMatcher =
-    domains.length > 0 || extensions.length > 0 || keywords.length > 0 || sources.length > 0 ||
-    minSizeBytes !== undefined || maxSizeBytes !== undefined;
+    domains.length > 0 || extensions.length > 0 || keywords.length > 0 || regex.length > 0 ||
+    sources.length > 0 || minSizeBytes !== undefined || maxSizeBytes !== undefined;
   const hasAction = Object.keys(action).length > 0;
   if (!hasMatcher || !hasAction) return null;
   return {
@@ -196,12 +221,33 @@ export function normalizeRule(raw: unknown, index = 0): DownloadRule | null {
       domains,
       extensions,
       keywords,
+      ...(regex.length ? { regex } : {}),
       sources,
       minSizeBytes,
       maxSizeBytes,
     },
     action,
   };
+}
+
+/** Validate user-entered regex lines; returns human-readable errors (empty = all valid). */
+export function validateRuleRegexPatterns(raw: unknown): string[] {
+  const errors: string[] = [];
+  const patterns = stringList(raw);
+  if (patterns.length > 20) errors.push('正则条件最多 20 条');
+  patterns.forEach((pattern, index) => {
+    if (pattern.length > 200) {
+      errors.push(`第 ${index + 1} 条正则超过 200 字符`);
+      return;
+    }
+    try {
+      new RegExp(pattern, 'i');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(`第 ${index + 1} 条正则无效：${pattern}（${message}）`);
+    }
+  });
+  return errors;
 }
 
 export function normalizeRules(raw: unknown): DownloadRule[] {
@@ -238,6 +284,16 @@ export function ruleMatches(rule: DownloadRule, query: RuleQuery): boolean {
   }
   if (match.keywords?.length) {
     if (!match.keywords.some((keyword) => haystack.includes(keyword))) return false;
+  }
+  if (match.regex?.length) {
+    const matched = match.regex.some((pattern) => {
+      try {
+        return new RegExp(pattern, 'i').test(`${query.url} ${query.filename || ''}`);
+      } catch {
+        return false;
+      }
+    });
+    if (!matched) return false;
   }
   if (match.sources?.length) {
     const source = query.source || 'manual';

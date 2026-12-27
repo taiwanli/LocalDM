@@ -5,6 +5,7 @@ import fsp from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import type {
   CapturePayload,
+  Category,
   DownloadTask,
   MediaAudioFormat,
   MediaQuality,
@@ -12,7 +13,7 @@ import type {
   TaskStatus,
 } from '../../shared/types';
 import { isMediaAudioFormat, isYtDlpUrl, normalizeDownloadUrl } from '../../shared/media';
-import { normalizeTaskPriority } from '../../shared/types';
+import { CATEGORY_LABELS, normalizeTaskPriority } from '../../shared/types';
 import type { DownloadRule, RuleResolution, RuleSource } from '../../shared/rules';
 import { resolveRule } from '../../shared/rules';
 import { extractHttpCredentials, headersForUrl, mergeHeaderRecords } from '../../shared/siteHeaders';
@@ -51,6 +52,8 @@ import {
   sha256Directory,
   sha256File,
 } from './postComplete';
+import { runPostProcessing, type TranscodeTarget } from './postProcess';
+import type { RuleHit } from '../ruleStore';
 import { isRetryableError, retryDelayForAttempt } from '../../shared/retryPolicy';
 import { deleteTaskLog, logError, logTask } from '../logger';
 import { downloadModePreset, resolveDownloadMode } from '../../shared/downloadMode';
@@ -102,6 +105,12 @@ export interface TaskRunnerDeps {
   /** Move finished files into archiveDir (single-file tasks only). */
   archiveOnComplete?: boolean;
   archiveDir?: string;
+  /** Post-processing after completion. */
+  postExtractArchive?: boolean;
+  postExtractDir?: string;
+  postTranscodeEnabled?: boolean;
+  postTranscodeTarget?: TranscodeTarget;
+  onRuleMatched?: (hit: Omit<RuleHit, 'id' | 'at'>) => void;
   onTaskStatusSettled?: (task: DownloadTask, previousStatus: TaskStatus | undefined) => void;
   /** Fired once a newly captured/created task has been persisted. */
   onTaskCreated?: (task: DownloadTask) => void;
@@ -116,8 +125,9 @@ export function shouldUseProtocolEngine(
   task: Pick<DownloadTask, 'mediaKind' | 'url' | 'mirrorUrls'>,
 ): boolean {
   if (shouldUseTorrentEngine(task)) return false;
-  if (isRemoteProtocolUrl(task.url)) return true;
-  return Array.isArray(task.mirrorUrls) && task.mirrorUrls.length > 0;
+  // HTTP(S) mirrors are handled by RangeEngine (health probe + validated resume/failover);
+  // only remote protocols need the aria2-based protocol engine.
+  return isRemoteProtocolUrl(task.url);
 }
 
 const ACTIVE_STATUSES = new Set<TaskStatus>(['probing', 'downloading', 'merging']);
@@ -168,6 +178,7 @@ export class TaskRunner extends EventEmitter {
   private readonly pathReservations = new Map<string, string>();
   private readonly hashIndex: HashIndex;
   private persistTimer: NodeJS.Timeout | null = null;
+  private nextQueueOrder = 1;
 
   constructor(private deps: TaskRunnerDeps) {
     super();
@@ -211,6 +222,21 @@ export class TaskRunner extends EventEmitter {
   private hydrateFromDisk(): void {
     const loaded = normalizeTasksForRestore(loadTasksState(this.deps.userDataDir));
     let adjusted = false;
+    const chronological = [...loaded].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    let maxOrder = 0;
+    for (const task of loaded) {
+      if (typeof task.queueOrder === 'number' && Number.isFinite(task.queueOrder)) {
+        maxOrder = Math.max(maxOrder, Math.floor(task.queueOrder));
+      }
+    }
+    for (const task of chronological) {
+      if (task.queueOrder === undefined || !Number.isFinite(task.queueOrder)) {
+        maxOrder += 1;
+        task.queueOrder = maxOrder;
+        adjusted = true;
+      }
+    }
+    this.nextQueueOrder = maxOrder + 1;
     for (const task of loaded) {
       if (task.status === 'queued' && task.repeatRule && task.repeatRule !== 'none') {
         const resolved = resolveMissedRecurrence(task, new Date());
@@ -444,6 +470,12 @@ export class TaskRunner extends EventEmitter {
     return count;
   }
 
+  private allocateQueueOrder(): number {
+    const value = this.nextQueueOrder;
+    this.nextQueueOrder += 1;
+    return value;
+  }
+
   private engineOptions(task?: DownloadTask) {
     const mode = resolveDownloadMode(this.deps.downloadMode);
     const preset = downloadModePreset(mode);
@@ -537,12 +569,13 @@ export class TaskRunner extends EventEmitter {
   private promoteQueue(): void {
     const slots = this.maxConcurrentSlots() - this.activeCount();
     if (slots <= 0) return;
-    // Higher priority first (0 = high), then FIFO by creation time.
+    // Higher priority first (0 = high), then manual queue order, then FIFO creation time.
     const queued = [...this.tasks.values()]
       .filter((task) => task.status === 'queued')
       .sort(
         (a, b) =>
           normalizeTaskPriority(a.priority) - normalizeTaskPriority(b.priority) ||
+          (a.queueOrder ?? Number.MAX_SAFE_INTEGER) - (b.queueOrder ?? Number.MAX_SAFE_INTEGER) ||
           a.createdAt.localeCompare(b.createdAt),
       );
     let started = 0;
@@ -772,7 +805,51 @@ export class TaskRunner extends EventEmitter {
           }
         }
       }
-      // Duplicate-content index (final path after optional archive move).
+      const extractOn = Boolean(this.deps.postExtractArchive);
+      const transcodeOn = Boolean(this.deps.postTranscodeEnabled);
+      if (extractOn || transcodeOn) {
+        const latestBefore = this.tasks.get(taskId);
+        if (latestBefore && latestBefore.status === 'completed') {
+          const target = this.deps.postTranscodeTarget;
+          const transcodeTarget: TranscodeTarget =
+            target === 'mp3' || target === 'm4a' ? target : 'mp4';
+          try {
+            const result = await runPostProcessing(latestBefore.savePath, {
+              extractArchive: extractOn,
+              extractDir: String(this.deps.postExtractDir || '').trim(),
+              transcodeEnabled: transcodeOn,
+              transcodeTarget,
+              ffmpegPath: defaultFfmpegPath(this.deps.appRoot || process.cwd(), this.deps.ffmpegPath),
+            });
+            if (result.steps.length) {
+              const mergedDerived = [...(latestBefore.derivedFiles || [])];
+              for (const file of result.derivedFiles) {
+                if (!mergedDerived.includes(file)) mergedDerived.push(file);
+              }
+              task = this.patch(taskId, {
+                postProcessSteps: [...(latestBefore.postProcessSteps || []), ...result.steps],
+                ...(mergedDerived.length ? { derivedFiles: mergedDerived } : {}),
+              }) || latestBefore;
+              for (const step of result.steps) {
+                logTask(taskId, 'post-process', step.kind, step.status, step.detail.slice(0, 160));
+              }
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            logError('post-process failed', taskId, message);
+            const failedStep = {
+              kind: transcodeOn && !extractOn ? ('transcode' as const) : ('extract' as const),
+              status: 'error' as const,
+              detail: message,
+              at: new Date().toISOString(),
+            };
+            task = this.patch(taskId, {
+              postProcessSteps: [...(latestBefore.postProcessSteps || []), failedStep],
+            }) || latestBefore;
+          }
+        }
+      }
+      // Duplicate-content index (final path after optional archive move / post-processing).
       let latest = this.tasks.get(taskId) || task;
       if (computedHash && latest) {
         this.recordFinishedHash(latest, computedHash, computedSize);
@@ -1480,6 +1557,8 @@ export class TaskRunner extends EventEmitter {
       headers,
       retryCount: 0,
       priority: payload.priority !== undefined ? normalizeTaskPriority(payload.priority) : resolvedRule.priority ?? 1,
+      queueOrder: this.allocateQueueOrder(),
+      activeSourceUrl: rawUrl,
       expectedSha256: normalizeSha256(payload.expectedSha256),
       scheduledAt,
       createdAt: new Date().toISOString(),
@@ -1488,7 +1567,21 @@ export class TaskRunner extends EventEmitter {
     if (task.scheduledAt && Date.parse(task.scheduledAt) <= Date.now()) task.scheduledAt = undefined;
     this.upsert(task);
     logTask(task.id, 'created', rawUrl, 'save', task.savePath);
-    if (task.ruleId) logTask(task.id, 'rule', `${task.ruleId} ${task.ruleName || ''}`.trim());
+    if (task.ruleId) {
+      logTask(task.id, 'rule', `${task.ruleId} ${task.ruleName || ''}`.trim());
+      try {
+        this.deps.onRuleMatched?.({
+          ruleId: task.ruleId,
+          ruleName: task.ruleName || '',
+          url: task.url,
+          filename: task.filename,
+          source,
+          taskId: task.id,
+        });
+      } catch {
+        /* rule hit history is best effort */
+      }
+    }
     if (startPaused) {
       const pausedTask = this.patch(task.id, { status: 'paused' })!;
       logTask(task.id, 'startPaused');
@@ -1706,7 +1799,8 @@ export class TaskRunner extends EventEmitter {
       ) => {
         const current = this.tasks.get(taskId);
         if (!current) return;
-        const totalBytes = current.totalBytes || segments.at(-1)?.end || 0;
+        const segTotal = segments.length ? Math.max(...segments.map((segment) => segment.end)) : 0;
+        const totalBytes = segTotal || current.totalBytes;
         const etaSeconds =
           speedBps > 0 && totalBytes > doneBytes ? (totalBytes - doneBytes) / speedBps : null;
         this.patch(taskId, {
@@ -1738,6 +1832,23 @@ export class TaskRunner extends EventEmitter {
         if (info.message && info.message !== `effectiveConnections=${info.effectiveConnections}`) {
           logError('adaptive', taskId, info.message);
         }
+      },
+      onSourceSwitch: (taskId: string, info: { from: string; to: string; reason: string }) => {
+        const task = this.tasks.get(taskId);
+        if (!task) return;
+        const history = [
+          ...(task.sourceHistory || []),
+          { at: new Date().toISOString(), from: info.from, to: info.to, reason: info.reason.slice(0, 200) },
+        ].slice(-20);
+        this.patch(taskId, {
+          activeSourceUrl: info.to,
+          sourceSwitchCount: (task.sourceSwitchCount || 0) + 1,
+          sourceHistory: history,
+          totalBytes: 0,
+          doneBytes: 0,
+          segments: [],
+        });
+        logTask(taskId, 'source switch', `${info.from} -> ${info.to}`, info.reason.slice(0, 120));
       },
     };
   }
@@ -1878,6 +1989,157 @@ export class TaskRunner extends EventEmitter {
     return updated;
   }
 
+  /** Queued tasks in the exact order promoteQueue would start them. */
+  private queuedInOrder(): DownloadTask[] {
+    return [...this.tasks.values()]
+      .filter((task) => task.status === 'queued')
+      .sort(
+        (a, b) =>
+          normalizeTaskPriority(a.priority) - normalizeTaskPriority(b.priority) ||
+          (a.queueOrder ?? Number.MAX_SAFE_INTEGER) - (b.queueOrder ?? Number.MAX_SAFE_INTEGER) ||
+          a.createdAt.localeCompare(b.createdAt),
+      );
+  }
+
+  /** Move a queued task up/down by one position; adjacent priority/order slots are swapped. */
+  moveTaskInQueue(taskId: string, direction: 'up' | 'down'): DownloadTask {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`[TaskRunner] unknown task id=${taskId}`);
+    if (task.status !== 'queued') throw new Error('仅排队中的任务可以调整队列顺序');
+    const queued = this.queuedInOrder();
+    const index = queued.findIndex((item) => item.id === taskId);
+    const targetIndex = index + (direction === 'up' ? -1 : 1);
+    if (index < 0 || targetIndex < 0 || targetIndex >= queued.length) return task;
+    const other = queued[targetIndex];
+    const taskPriority = normalizeTaskPriority(task.priority);
+    const otherPriority = normalizeTaskPriority(other.priority);
+    const taskOrder = task.queueOrder ?? index + 1;
+    const otherOrder = other.queueOrder ?? targetIndex + 1;
+    this.patch(task.id, { priority: otherPriority, queueOrder: otherOrder });
+    this.patch(other.id, { priority: taskPriority, queueOrder: taskOrder });
+    this.persistSoon();
+    this.promoteQueue();
+    return this.tasks.get(taskId) || task;
+  }
+
+  /** Drag-and-drop reorder: insert taskId before targetTaskId in the effective queue order. */
+  reorderQueueTask(taskId: string, targetTaskId: string): DownloadTask {
+    const task = this.tasks.get(taskId);
+    const target = this.tasks.get(targetTaskId);
+    if (!task) throw new Error(`[TaskRunner] unknown task id=${taskId}`);
+    if (!target) throw new Error(`[TaskRunner] unknown task id=${targetTaskId}`);
+    if (task.status !== 'queued' || target.status !== 'queued') {
+      throw new Error('仅排队中的任务可以调整队列顺序');
+    }
+    if (taskId === targetTaskId) return task;
+    const order = this.queuedInOrder();
+    const fromIndex = order.findIndex((item) => item.id === taskId);
+    if (fromIndex < 0) return task;
+    const priorityPool = order.map((item) => normalizeTaskPriority(item.priority)).sort((a, b) => a - b);
+    const next = [...order];
+    const [moved] = next.splice(fromIndex, 1);
+    const targetIndex = next.findIndex((item) => item.id === targetTaskId);
+    const insertAt = targetIndex < 0 ? next.length : targetIndex;
+    next.splice(insertAt, 0, moved);
+    next.forEach((item, index) => {
+      this.patch(item.id, { priority: priorityPool[index], queueOrder: index + 1 });
+    });
+    this.persistSoon();
+    this.promoteQueue();
+    return this.tasks.get(taskId) || task;
+  }
+
+  /** Batch edit priority/category/saveDir (saveDir only for queued tasks without partial files). */
+  batchUpdate(
+    ids: string[],
+    patch: { priority?: TaskPriority; category?: Category; saveDir?: string },
+  ): { updated: number; skipped: number; tasks: DownloadTask[] } {
+    const uniqueIds = [...new Set((ids || []).filter((id): id is string => typeof id === 'string' && !!id))];
+    if (!uniqueIds.length) throw new Error('未选择任务');
+    const hasPriority = patch.priority !== undefined;
+    const hasCategory = patch.category !== undefined;
+    const hasSaveDir = patch.saveDir !== undefined && String(patch.saveDir).trim() !== '';
+    if (!hasPriority && !hasCategory && !hasSaveDir) {
+      throw new Error('批量编辑至少需要优先级、分类或保存目录中的一项');
+    }
+    if (hasCategory && !(CATEGORY_LABELS as Record<string, string>)[String(patch.category)]) {
+      throw new Error(`无效分类：${String(patch.category)}`);
+    }
+    if (hasPriority && ![0, 1, 2].includes(Number(patch.priority))) {
+      throw new Error('优先级必须是 0、1 或 2');
+    }
+    const saveDirRaw = hasSaveDir ? path.resolve(String(patch.saveDir).trim()) : '';
+    const updatedIds: string[] = [];
+    const skippedIds: string[] = [];
+    for (const id of uniqueIds) {
+      const task = this.tasks.get(id);
+      if (!task) {
+        skippedIds.push(id);
+        continue;
+      }
+      const next: Partial<DownloadTask> = {};
+      if (hasPriority) next.priority = normalizeTaskPriority(patch.priority);
+      if (hasCategory) next.category = patch.category;
+      let dir = '';
+      if (hasSaveDir) {
+        // Changing saveDir on queued tasks only: paused/running tasks may already own .part bytes.
+        if (task.status !== 'queued') {
+          if (!hasPriority && !hasCategory) {
+            skippedIds.push(id);
+            continue;
+          }
+        } else {
+          dir = saveDirRaw;
+        }
+      }
+      if (dir) {
+        fs.mkdirSync(dir, { recursive: true });
+        const claimedName = this.claimSavePath(task.id, dir, task.filename);
+        next.savePath = path.join(dir, claimedName);
+        next.filename = claimedName;
+      }
+      if (Object.keys(next).length) {
+        this.patch(id, next);
+        updatedIds.push(id);
+      } else {
+        skippedIds.push(id);
+      }
+    }
+    if (!updatedIds.length) {
+      return { updated: 0, skipped: skippedIds.length, tasks: [] };
+    }
+    this.persistSoon();
+    this.promoteQueue();
+    return {
+      updated: updatedIds.length,
+      skipped: skippedIds.length,
+      tasks: updatedIds.map((id) => this.tasks.get(id)).filter((task): task is DownloadTask => Boolean(task)),
+    };
+  }
+
+  /** Remove finished/cancelled tasks older than retentionDays; optionally deletes their files. */
+  async cleanupExpiredTasks(options: {
+    retentionDays: number;
+    deleteFiles: boolean;
+    now?: number;
+  }): Promise<{ removed: number; deletedFiles: number; retentionDays: number }> {
+    const days = Math.max(1, Math.floor(Number(options.retentionDays) || 0));
+    const now = options.now ?? Date.now();
+    const cutoff = now - days * 24 * 3600 * 1000;
+    const expired = [...this.tasks.values()].filter((task) => {
+      if (task.status !== 'completed' && task.status !== 'cancelled') return false;
+      const at = Date.parse(task.updatedAt || task.createdAt || '');
+      return Number.isFinite(at) && at <= cutoff;
+    });
+    let deletedFiles = 0;
+    for (const task of expired) {
+      const hadFile = fs.existsSync(task.savePath);
+      await this.remove(task.id, options.deleteFiles);
+      if (options.deleteFiles && hadFile) deletedFiles += 1;
+    }
+    return { removed: expired.length, deletedFiles, retentionDays: days };
+  }
+
   async pauseAll(): Promise<number> {
     const targets = [...this.tasks.values()].filter(
       (task) =>
@@ -1967,6 +2229,15 @@ export class TaskRunner extends EventEmitter {
       } else {
         await fsp.rm(target, { force: true }).catch(() => undefined);
         await fsp.rm(`${target}.part`, { force: true }).catch(() => undefined);
+      }
+      for (const derived of task.derivedFiles || []) {
+        if (!derived || path.resolve(derived) === path.resolve(target)) continue;
+        const derivedDir = await fsp
+          .stat(derived)
+          .then((s) => s.isDirectory())
+          .catch(() => false);
+        if (derivedDir) await fsp.rm(derived, { recursive: true, force: true }).catch(() => undefined);
+        else await fsp.rm(derived, { force: true }).catch(() => undefined);
       }
     }
     const sidecarDir = path.join(this.deps.userDataDir, 'tasks');

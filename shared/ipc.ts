@@ -13,7 +13,7 @@ import type {
 import type { ToolInfo, ToolKind, ToolProgress } from './tools';
 import type { FeedDownloadMode } from './rss';
 import type { PlaylistInfo } from './media';
-import type { DownloadRule, RuleResolution, RuleSource } from './rules';
+import type { DownloadRule, RuleHit, RuleResolution, RuleSource } from './rules';
 
 export interface PluginInfo {
   id: string;
@@ -22,6 +22,51 @@ export interface PluginInfo {
   hooks: string[];
   enabled: boolean;
   error?: string;
+  apiVersion?: number;
+  permissions?: string[];
+  runCount?: number;
+  failureCount?: number;
+  lastRunAt?: string;
+  lastError?: string;
+  logs?: string[];
+}
+
+export type WebhookDeliveryStatus = 'pending' | 'retrying' | 'success' | 'failed';
+
+export interface WebhookDeliveryInfo {
+  id: string;
+  event: string;
+  url: string;
+  taskId: string;
+  filename: string;
+  status: WebhookDeliveryStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextAttemptAt: number;
+  createdAt: number;
+  updatedAt: number;
+  lastStatusCode?: number;
+  lastError?: string;
+  durationMs?: number;
+  task?: DownloadTask;
+}
+
+export interface BatchUpdatePatch {
+  priority?: TaskPriority;
+  category?: DownloadTask['category'];
+  saveDir?: string;
+}
+
+export interface BatchUpdateResult {
+  updated: number;
+  skipped: number;
+  tasks: DownloadTask[];
+}
+
+export interface CleanupResult {
+  removed: number;
+  deletedFiles: number;
+  retentionDays: number;
 }
 
 export interface AboutInfo {
@@ -248,6 +293,9 @@ export interface LocalDmBridge {
   setTaskSpeedLimit: (taskId: string, limitBps: number) => Promise<DownloadTask>;
   setTaskMediaQuality: (taskId: string, quality: MediaQuality) => Promise<DownloadTask>;
   setTaskPriority: (taskId: string, priority: TaskPriority) => Promise<DownloadTask>;
+  moveTaskInQueue: (taskId: string, direction: 'up' | 'down') => Promise<DownloadTask>;
+  reorderQueueTask: (taskId: string, targetTaskId: string) => Promise<DownloadTask>;
+  batchUpdateTasks: (ids: string[], patch: BatchUpdatePatch) => Promise<BatchUpdateResult>;
   removeTask: (taskId: string, deleteFiles: boolean) => Promise<void>;
   /** Detect yt-dlp / ffmpeg / aria2c and read their versions. */
   checkTools: () => Promise<ToolInfo[]>;
@@ -286,10 +334,17 @@ export interface LocalDmBridge {
   saveRule: (rule: DownloadRule) => Promise<{ rule: DownloadRule; rules: DownloadRule[] }>;
   removeRule: (id: string) => Promise<boolean>;
   saveAllRules: (rules: DownloadRule[]) => Promise<DownloadRule[]>;
+  reorderRules: (ids: string[]) => Promise<DownloadRule[]>;
+  listRuleHits: () => Promise<RuleHit[]>;
   previewRule: (url: string, source?: RuleSource) => Promise<RuleResolution>;
   listPlugins: () => Promise<PluginInfo[]>;
   reloadPlugins: () => Promise<PluginInfo[]>;
+  setPluginEnabled: (id: string, enabled: boolean) => Promise<PluginInfo[]>;
   openPluginsDir: () => Promise<void>;
+  listWebhookDeliveries: () => Promise<WebhookDeliveryInfo[]>;
+  replayWebhookDelivery: (id: string) => Promise<WebhookDeliveryInfo | null>;
+  removeWebhookDelivery: (id: string) => Promise<boolean>;
+  runCleanup: () => Promise<CleanupResult>;
   updateTrackerSubscription: () => Promise<{ url: string; updatedAt: string; count: number; updated: boolean }>;
   pauseAllTasks: () => Promise<number>;
   resumeAllTasks: () => Promise<number>;
