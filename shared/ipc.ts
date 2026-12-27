@@ -14,6 +14,15 @@ import type { ToolInfo, ToolKind, ToolProgress } from './tools';
 import type { FeedDownloadMode } from './rss';
 import type { PlaylistInfo } from './media';
 import type { DownloadRule, RuleHit, RuleResolution, RuleSource } from './rules';
+import type { DiagnosticsReport } from './diagnostics';
+import type { Workflow, WorkflowRun } from './workflows';
+import type {
+  RemoteAccessStatus,
+  RemotePairingPayload,
+  RemoteScope,
+} from './remote';
+
+export type TaskRepairAction = 'retry' | 'retry_no_proxy' | 'switch_mirror';
 
 export interface PluginInfo {
   id: string;
@@ -29,6 +38,18 @@ export interface PluginInfo {
   lastRunAt?: string;
   lastError?: string;
   logs?: string[];
+  /** Plugin signature verification result. */
+  signatureStatus?: 'unsigned' | 'valid' | 'invalid' | 'untrusted';
+  signerFingerprint?: string;
+}
+
+export interface PluginAuditEntry {
+  ts: string;
+  action: 'reload' | 'enable' | 'disable' | 'run' | 'signature_blocked';
+  pluginId: string;
+  hook?: string;
+  ok: boolean;
+  detail?: string;
 }
 
 export type WebhookDeliveryStatus = 'pending' | 'retrying' | 'success' | 'failed';
@@ -341,6 +362,30 @@ export interface LocalDmBridge {
   reloadPlugins: () => Promise<PluginInfo[]>;
   setPluginEnabled: (id: string, enabled: boolean) => Promise<PluginInfo[]>;
   openPluginsDir: () => Promise<void>;
+  listPluginAudit: (limit?: number) => Promise<PluginAuditEntry[]>;
+  /** Environment self-check for the diagnostics center. */
+  runDiagnostics: () => Promise<DiagnosticsReport>;
+  /** One-click repair for a failed task. */
+  repairTask: (taskId: string, action: TaskRepairAction) => Promise<DownloadTask>;
+  cancelPostProcess: (taskId: string) => Promise<boolean>;
+  retryPostProcess: (taskId: string) => Promise<DownloadTask>;
+  listWorkflows: () => Promise<Workflow[]>;
+  saveWorkflow: (workflow: Partial<Workflow> & Record<string, unknown>) => Promise<{ workflow: Workflow; workflows: Workflow[] }>;
+  removeWorkflow: (id: string) => Promise<boolean>;
+  setWorkflowEnabled: (id: string, enabled: boolean) => Promise<Workflow[]>;
+  importWorkflows: () => Promise<{ imported: number; workflows: Workflow[] } | null>;
+  exportWorkflows: (ids?: string[]) => Promise<string | null>;
+  testWorkflow: (id: string) => Promise<WorkflowRun>;
+  listWorkflowRuns: (workflowId?: string) => Promise<WorkflowRun[]>;
+  getRemoteStatus: () => Promise<RemoteAccessStatus>;
+  setRemoteAccessEnabled: (enabled: boolean) => Promise<RemoteAccessStatus>;
+  createRemotePairing: (options?: {
+    scope?: RemoteScope;
+    ttlMinutes?: number;
+    sessionMinutes?: number;
+  }) => Promise<RemotePairingPayload>;
+  revokeRemoteSession: (id: string) => Promise<RemoteAccessStatus>;
+  revokeAllRemoteSessions: () => Promise<RemoteAccessStatus>;
   listWebhookDeliveries: () => Promise<WebhookDeliveryInfo[]>;
   replayWebhookDelivery: (id: string) => Promise<WebhookDeliveryInfo | null>;
   removeWebhookDelivery: (id: string) => Promise<boolean>;

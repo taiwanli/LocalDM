@@ -12,7 +12,21 @@ import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import { uniqueFilename } from '../../shared/url';
 import { assertEnoughDiskSpace } from './postComplete';
-import type { PostProcessStep } from '../../shared/types';
+import type { PostProcessStep, TranscodeHardwareMode, TranscodeTarget } from '../../shared/types';
+import {
+  isHardwareEncoder,
+  isVideoTranscodeTarget,
+  parseEncoderList,
+  parseFfmpegDuration,
+  parseFfmpegProgressLine,
+  percentFromOutTime,
+  pickVideoEncoder,
+  transcodeOutputBaseName,
+  type DetectedEncoders,
+  type VideoEncoder,
+} from '../../shared/mediaPresets';
+
+export type { TranscodeTarget };
 
 const pipelineAsync = promisify(pipeline);
 
@@ -314,61 +328,242 @@ export async function extractZip(archivePath: string, options: ExtractZipOptions
   }
 }
 
-export const TRANSCODE_TARGETS = ['mp4', 'mp3', 'm4a'] as const;
-export type TranscodeTarget = (typeof TRANSCODE_TARGETS)[number];
+export const TRANSCODE_TARGETS = ['mp4', 'mp4-h265', 'mp4-720p', 'mp4-1080p', 'mp3', 'm4a'] as const;
 
 const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.avi', '.mov', '.flv', '.webm', '.ts', '.m4v', '.wmv', '.mpg', '.mpeg', '.3gp']);
 const AUDIO_EXTS = new Set(['.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg', '.opus', '.wma']);
 
 export function canTranscode(filePath: string, target: TranscodeTarget): boolean {
   const ext = path.extname(filePath).toLowerCase();
-  if (target === 'mp4') return VIDEO_EXTS.has(ext);
+  if (isVideoTranscodeTarget(target)) return VIDEO_EXTS.has(ext);
   return VIDEO_EXTS.has(ext) || AUDIO_EXTS.has(ext);
 }
 
-export function transcodeArgsFor(input: string, output: string, target: TranscodeTarget): string[] {
+export function transcodeArgsFor(
+  input: string,
+  output: string,
+  target: TranscodeTarget,
+  encoder?: VideoEncoder,
+): string[] {
   const base = ['-y', '-hide_banner', '-loglevel', 'error', '-i', input];
-  if (target === 'mp4') {
-    return [...base, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', output];
-  }
   if (target === 'mp3') {
     return [...base, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', output];
   }
-  return [...base, '-vn', '-c:a', 'aac', '-b:a', '192k', output];
+  if (target === 'm4a') {
+    return [...base, '-vn', '-c:a', 'aac', '-b:a', '192k', output];
+  }
+  const chosen: VideoEncoder = encoder ?? pickVideoEncoder(target, null, 'off');
+  const filters: string[] = [];
+  if (target === 'mp4-720p') filters.push('scale=-2:720:flags=bicubic');
+  if (target === 'mp4-1080p') filters.push('scale=-2:1080:flags=bicubic');
+  let videoArgs: string[];
+  switch (chosen) {
+    case 'libx265':
+      videoArgs = ['-c:v', 'libx265', '-preset', 'fast', '-crf', '28', '-tag:v', 'hvc1'];
+      break;
+    case 'h264_nvenc':
+      videoArgs = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '23', '-b:v', '0'];
+      break;
+    case 'hevc_nvenc':
+      videoArgs = ['-c:v', 'hevc_nvenc', '-preset', 'p4', '-cq', '28', '-b:v', '0', '-tag:v', 'hvc1'];
+      break;
+    case 'h264_qsv':
+      videoArgs = ['-c:v', 'h264_qsv', '-global_quality', '23'];
+      break;
+    case 'hevc_qsv':
+      videoArgs = ['-c:v', 'hevc_qsv', '-global_quality', '28', '-tag:v', 'hvc1'];
+      break;
+    case 'h264_amf':
+      videoArgs = ['-c:v', 'h264_amf', '-qp_i', '23', '-qp_p', '23'];
+      break;
+    case 'hevc_amf':
+      videoArgs = ['-c:v', 'hevc_amf', '-qp_i', '28', '-qp_p', '28', '-tag:v', 'hvc1'];
+      break;
+    case 'libx264':
+    default:
+      videoArgs = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23'];
+      break;
+  }
+  return [
+    ...base,
+    ...(filters.length ? ['-vf', filters.join(',')] : []),
+    ...videoArgs,
+    '-c:a',
+    'aac',
+    '-b:a',
+    '192k',
+    '-movflags',
+    '+faststart',
+    output,
+  ];
+}
+
+/** Detect available hardware H.264/H.265 encoders by asking ffmpeg for its encoder list. */
+export async function detectHardwareEncoders(ffmpegPath: string): Promise<DetectedEncoders> {
+  const ffmpeg = String(ffmpegPath || '').trim();
+  if (!ffmpeg || !fs.existsSync(ffmpeg)) return { h264: [], h265: [] };
+  return new Promise((resolve) => {
+    let settled = false;
+    let output = '';
+    const finish = (value: DetectedEncoders): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(ffmpeg, ['-hide_banner', '-encoders'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch {
+      resolve({ h264: [], h265: [] });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      finish({ h264: [], h265: [] });
+    }, 5000);
+    timer.unref?.();
+    const collect = (chunk: Buffer): void => {
+      if (output.length < 512 * 1024) output += chunk.toString('utf8');
+    };
+    child.stdout?.on('data', collect);
+    child.stderr?.on('data', collect);
+    child.on('error', () => finish({ h264: [], h265: [] }));
+    child.on('close', () => finish(parseEncoderList(output)));
+  });
 }
 
 export interface TranscodeOptions {
   timeoutMs?: number;
   ffmpegPath: string;
+  hardware?: TranscodeHardwareMode;
+  /** Pre-detected encoders; when omitted and hardware != off, ffmpeg is probed once. */
+  availableEncoders?: DetectedEncoders | null;
+  onProgress?: (percent: number, detail: string) => void;
+  signal?: AbortSignal;
+  /** Test seam: inject a fake child process instead of spawning ffmpeg. */
+  spawnImpl?: typeof spawn;
+}
+
+export interface TranscodeResult {
+  outputPath: string;
+  encoder: string;
+  hardware: boolean;
+}
+
+interface SpawnedLike {
+  stdout?: NodeJS.ReadableStream | null;
+  stderr?: NodeJS.ReadableStream | null;
+  kill: (signal?: NodeJS.Signals | number) => boolean;
+  on: (event: string, listener: (...args: unknown[]) => void) => unknown;
+}
+
+function abortReason(): Error {
+  const error = new Error('[postProcess] 转码已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
 }
 
 export async function transcodeFile(
   filePath: string,
   target: TranscodeTarget,
   options: TranscodeOptions,
-): Promise<{ outputPath: string }> {
+): Promise<TranscodeResult> {
   const input = path.resolve(filePath);
   const stat = await fsp.stat(input).catch(() => null);
   if (!stat || !stat.isFile()) throw new Error('[postProcess] 转码输入文件不存在');
   if (!canTranscode(input, target)) throw new Error(`[postProcess] 文件类型不支持转码为 ${target}`);
   const ffmpeg = String(options.ffmpegPath || '').trim();
   if (!ffmpeg || !fs.existsSync(ffmpeg)) throw new Error('[postProcess] 未找到 ffmpeg，可跳过或安装内置工具');
+  if (options.signal?.aborted) throw abortReason();
   const dir = path.dirname(input);
-  const base = path.basename(input, path.extname(input));
-  const wanted = `${base}.converted.${target}`;
+  const wanted = transcodeOutputBaseName(input, target);
   const name = uniqueFilename(dir, wanted, (candidate) => fs.existsSync(candidate));
   const output = path.join(dir, name);
-  const args = transcodeArgsFor(input, output, target);
+
+  let encoder: VideoEncoder | 'aac' | 'libmp3lame' = 'aac';
+  if (isVideoTranscodeTarget(target)) {
+    let detected = options.availableEncoders ?? null;
+    if (!detected && (options.hardware ?? 'auto') !== 'off') {
+      detected = await detectHardwareEncoders(ffmpeg);
+    }
+    encoder = pickVideoEncoder(target, detected, options.hardware ?? 'auto');
+  } else if (target === 'mp3') {
+    encoder = 'libmp3lame';
+  }
+  const baseArgs = transcodeArgsFor(
+    input,
+    output,
+    target,
+    isVideoTranscodeTarget(target) ? (encoder as VideoEncoder) : undefined,
+  );
+  // Keep -loglevel info in the real invocation so Duration can be parsed for progress.
+  const loggedArgs = baseArgs.map((arg, index) =>
+    arg === 'error' && baseArgs[index - 1] === '-loglevel' ? 'info' : arg,
+  );
+  const args = [
+    ...loggedArgs.slice(0, -1),
+    '-progress',
+    'pipe:1',
+    '-nostats',
+    loggedArgs[loggedArgs.length - 1],
+  ];
+
   const timeoutMs = Math.max(1000, options.timeoutMs ?? 20 * 60 * 1000);
+  const spawnFn = (options.spawnImpl || spawn) as unknown as (
+    command: string,
+    args: string[],
+    opts: { windowsHide?: boolean; stdio: Array<'ignore' | 'pipe'> },
+  ) => SpawnedLike;
   try {
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(ffmpeg, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      let child: SpawnedLike;
+      try {
+        child = spawnFn(ffmpeg, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (error) {
+        reject(new Error(`[postProcess] ffmpeg 启动失败：${error instanceof Error ? error.message : String(error)}`));
+        return;
+      }
       let stderr = '';
+      let stdoutBuf = '';
+      let durationSec: number | null = null;
+      let lastPercent = 0;
+      let lastReportAt = 0;
       let settled = false;
+      const report = (percent: number, detail: string, force = false): void => {
+        const clamped = Math.max(0, Math.min(100, Math.round(percent * 10) / 10));
+        const now = Date.now();
+        if (!force && clamped <= lastPercent && now - lastReportAt < 250) return;
+        if (!force && clamped - lastPercent < 0.5 && now - lastReportAt < 250) return;
+        lastPercent = Math.max(lastPercent, clamped);
+        lastReportAt = now;
+        try {
+          options.onProgress?.(clamped, detail);
+        } catch {
+          /* progress callback errors must not break ffmpeg */
+        }
+      };
+      const onAbort = (): void => {
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+        finish(abortReason());
+      };
       const finish = (error?: Error): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onAbort);
         if (error) reject(error);
         else resolve();
       };
@@ -381,14 +576,43 @@ export async function transcodeFile(
         finish(new Error(`[postProcess] ffmpeg 转码超时（${Math.round(timeoutMs / 1000)}s）`));
       }, timeoutMs);
       timer.unref?.();
-      child.stderr?.on('data', (chunk: Buffer) => {
-        stderr = (stderr + chunk.toString('utf8')).slice(-800);
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+      child.stdout?.on('data', (raw: unknown) => {
+        stdoutBuf += Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+        let index = stdoutBuf.indexOf('\n');
+        while (index >= 0) {
+          const line = stdoutBuf.slice(0, index);
+          stdoutBuf = stdoutBuf.slice(index + 1);
+          const update = parseFfmpegProgressLine(line);
+          if (update?.ended) {
+            report(100, '转码完成', true);
+          } else if (update && update.outTimeSec !== undefined) {
+            if (durationSec) {
+              report(percentFromOutTime(update.outTimeSec, durationSec), '正在转码');
+            }
+          }
+          index = stdoutBuf.indexOf('\n');
+        }
       });
-      child.on('error', (error) => finish(new Error(`[postProcess] ffmpeg 启动失败：${error.message}`)));
-      child.on('close', (code) => {
-        if (code === 0) finish();
-        else finish(new Error(`[postProcess] ffmpeg 退出码 ${code}${stderr ? `：${stderr.trim().slice(-300)}` : ''}`));
+      child.stderr?.on('data', (raw: unknown) => {
+        const chunk = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+        stderr = (stderr + chunk).slice(-8000);
+        if (durationSec === null) durationSec = parseFfmpegDuration(stderr);
       });
+      child.on('error', (raw: unknown) => {
+        const error = raw instanceof Error ? raw : new Error(String(raw));
+        finish(new Error(`[postProcess] ffmpeg 启动失败：${error.message}`));
+      });
+      child.on('close', (rawCode: unknown) => {
+        const code = typeof rawCode === 'number' ? rawCode : Number(rawCode);
+        if (code === 0) {
+          report(100, '转码完成', true);
+          finish();
+        } else {
+          finish(new Error(`[postProcess] ffmpeg 退出码 ${code}${stderr ? `：${stderr.trim().slice(-300)}` : ''}`));
+        }
+      });
+      report(0, '正在转码', true);
     });
   } catch (error) {
     await fsp.rm(output, { force: true }).catch(() => undefined);
@@ -399,7 +623,7 @@ export async function transcodeFile(
     await fsp.rm(output, { force: true }).catch(() => undefined);
     throw new Error('[postProcess] ffmpeg 未生成有效输出文件');
   }
-  return { outputPath: output };
+  return { outputPath: output, encoder, hardware: isHardwareEncoder(encoder) };
 }
 
 export interface PostProcessConfig {
@@ -408,6 +632,10 @@ export interface PostProcessConfig {
   transcodeEnabled: boolean;
   transcodeTarget: TranscodeTarget;
   ffmpegPath: string;
+  transcodeHardware?: TranscodeHardwareMode;
+  availableEncoders?: DetectedEncoders | null;
+  onProgress?: (percent: number, detail: string) => void;
+  signal?: AbortSignal;
 }
 
 /** Run configured post-processing for a completed file and return step records + outputs. */
@@ -448,18 +676,30 @@ export async function runPostProcessing(
       });
     } else {
       try {
-        const result = await transcodeFile(filePath, config.transcodeTarget, { ffmpegPath: config.ffmpegPath });
+        const result = await transcodeFile(filePath, config.transcodeTarget, {
+          ffmpegPath: config.ffmpegPath,
+          hardware: config.transcodeHardware,
+          availableEncoders: config.availableEncoders,
+          onProgress: config.onProgress,
+          signal: config.signal,
+        });
         derivedFiles.push(result.outputPath);
         steps.push({
           kind: 'transcode',
           status: 'done',
-          detail: `ffmpeg 已转为 ${config.transcodeTarget}`,
+          detail: `ffmpeg 已转为 ${config.transcodeTarget}（${result.encoder}${result.hardware ? ' 硬件加速' : ''}）`,
           output: result.outputPath,
+          hardware: result.encoder,
+          percent: 100,
           at: now(),
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        steps.push({ kind: 'transcode', status: 'error', detail: message, at: now() });
+        if (isAbortError(error)) {
+          steps.push({ kind: 'transcode', status: 'cancelled', detail: message, at: now() });
+        } else {
+          steps.push({ kind: 'transcode', status: 'error', detail: message, at: now() });
+        }
       }
     }
   }

@@ -42,6 +42,10 @@ export interface LocalApiTaskHandlers {
     ids: string[],
     patch: { priority?: 0 | 1 | 2; category?: string; saveDir?: string },
   ) => unknown;
+  /** One-click repair for a failed task. */
+  repair?: (id: string, action: 'retry' | 'retry_no_proxy' | 'switch_mirror') => Promise<unknown>;
+  retryPostProcess?: (id: string) => Promise<unknown>;
+  cancelPostProcess?: (id: string) => boolean;
 }
 
 export interface LocalApiSettingsHandlers {
@@ -98,6 +102,18 @@ export interface LocalApiDeps {
   };
   /** Expired task cleanup. */
   cleanup?: () => Promise<unknown> | unknown;
+  /** Environment self-check report for the diagnostics center. */
+  diagnostics?: () => Promise<unknown>;
+  /** Workflow automation (workflows 3.0). */
+  workflows?: {
+    list: () => unknown[];
+    save: (workflow: unknown) => unknown;
+    remove: (id: string) => boolean;
+    setEnabled?: (id: string, enabled: boolean) => unknown;
+    testRun: (id: string) => Promise<unknown>;
+    listRuns: (workflowId?: string) => unknown[];
+    importJson: (text: string) => unknown[];
+  };
 }
 
 const MEDIA_QUALITIES = new Set(['best', '2160', '1440', '1080', '720', '480', 'audio']);
@@ -783,6 +799,138 @@ export class LocalApiServer {
         this.json(res, 400, { ok: false, error: message });
       }
       return;
+    }
+
+    if (pathname === '/diagnostics' && method === 'GET') {
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      if (!this.deps.diagnostics) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      try {
+        this.json(res, 200, { ok: true, report: await this.deps.diagnostics() });
+      } catch (error) {
+        this.json(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+
+    const repairMatch = pathname.match(/^\/tasks\/([^/]+)\/(repair|postprocess\/retry|postprocess\/cancel)$/);
+    if (repairMatch && method === 'POST') {
+      const taskId = safeDecode(repairMatch[1]);
+      if (taskId === null) {
+        this.json(res, 400, { ok: false, error: 'bad_request' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      if (!this.deps.tasks.get(taskId)) {
+        this.json(res, 404, { ok: false, error: 'task_not_found' });
+        return;
+      }
+      try {
+        if (repairMatch[2] === 'repair') {
+          if (!this.deps.tasks.repair) {
+            this.json(res, 404, { ok: false, error: 'not_implemented' });
+            return;
+          }
+          const body = JSON.parse((await this.readBody(req)) || '{}') as Record<string, unknown>;
+          const action = String(body.action || 'retry');
+          if (action !== 'retry' && action !== 'retry_no_proxy' && action !== 'switch_mirror') {
+            throw new Error('invalid repair action');
+          }
+          await this.deps.tasks.repair(taskId, action);
+        } else if (repairMatch[2] === 'postprocess/retry') {
+          if (!this.deps.tasks.retryPostProcess) {
+            this.json(res, 404, { ok: false, error: 'not_implemented' });
+            return;
+          }
+          await this.deps.tasks.retryPostProcess(taskId);
+        } else {
+          if (!this.deps.tasks.cancelPostProcess) {
+            this.json(res, 404, { ok: false, error: 'not_implemented' });
+            return;
+          }
+          const cancelled = this.deps.tasks.cancelPostProcess(taskId);
+          this.json(res, 200, { ok: true, cancelled });
+          return;
+        }
+        this.json(res, 200, { ok: true, task: this.deps.tasks.get(taskId) });
+      } catch (error) {
+        this.json(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+
+    if (pathname === '/workflows' || pathname.startsWith('/workflows/')) {
+      if (!this.deps.workflows) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      try {
+        if (pathname === '/workflows' && method === 'GET') {
+          this.json(res, 200, { ok: true, workflows: this.deps.workflows.list(), runs: this.deps.workflows.listRuns() });
+          return;
+        }
+        if (pathname === '/workflows' && method === 'POST') {
+          const body = JSON.parse((await this.readBody(req)) || '{}') as Record<string, unknown>;
+          const workflow = this.deps.workflows.save(body);
+          this.json(res, 200, { ok: true, workflow, workflows: this.deps.workflows.list() });
+          return;
+        }
+        if (pathname === '/workflows/import' && method === 'POST') {
+          const body = JSON.parse((await this.readBody(req)) || '{}') as Record<string, unknown>;
+          const text = typeof body.json === 'string'
+            ? body.json
+            : body.workflows
+              ? JSON.stringify({ workflows: body.workflows })
+              : JSON.stringify(body);
+          const imported = this.deps.workflows.importJson(text);
+          this.json(res, 200, { ok: true, imported: imported.length, workflows: this.deps.workflows.list() });
+          return;
+        }
+        if (pathname === '/workflows/runs' && method === 'GET') {
+          const workflowId = url.searchParams.get('workflowId') || undefined;
+          this.json(res, 200, { ok: true, runs: this.deps.workflows.listRuns(workflowId) });
+          return;
+        }
+        const testMatch = pathname.match(/^\/workflows\/([^/]+)\/test$/);
+        if (testMatch && method === 'POST') {
+          const id = safeDecode(testMatch[1]);
+          if (!id) throw new Error('invalid workflow id');
+          const run = await this.deps.workflows.testRun(id);
+          this.json(res, 200, { ok: true, run });
+          return;
+        }
+        const workflowMatch = pathname.match(/^\/workflows\/([^/]+)$/);
+        if (workflowMatch) {
+          const id = safeDecode(workflowMatch[1]);
+          if (!id) throw new Error('invalid workflow id');
+          if (method === 'DELETE') {
+            const removed = this.deps.workflows.remove(id);
+            this.json(res, removed ? 200 : 404, { ok: removed, error: removed ? undefined : 'workflow_not_found' });
+            return;
+          }
+          if (method === 'PATCH' && this.deps.workflows.setEnabled) {
+            const body = JSON.parse((await this.readBody(req)) || '{}') as Record<string, unknown>;
+            this.deps.workflows.setEnabled(id, body.enabled === true);
+            this.json(res, 200, { ok: true, workflows: this.deps.workflows.list() });
+            return;
+          }
+        }
+      } catch (error) {
+        this.json(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+        return;
+      }
     }
 
     if (pathname === '/webhooks/test' && method === 'POST') {

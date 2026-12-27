@@ -25,7 +25,8 @@ import {
   MEDIA_QUALITY_LABELS,
   UPDATE_CHANNEL_LABELS,
 } from '@shared/types';
-import type { ApiAuditEntry, PluginInfo, ProxyTestResult, TaskImportResult, WebhookDeliveryInfo } from '@shared/ipc';
+import type { ApiAuditEntry, PluginAuditEntry, PluginInfo, ProxyTestResult, TaskImportResult, WebhookDeliveryInfo } from '@shared/ipc';
+import { TRANSCODE_PRESETS } from '@shared/mediaPresets';
 import type { ToolInfo, ToolKind, ToolProgress } from '@shared/tools';
 import { TOOL_SETTINGS_KEYS } from '@shared/tools';
 import { buildProxyUrl, parseProxyUrl } from '@shared/proxy';
@@ -52,6 +53,8 @@ interface Props {
   onResetApiToken?: () => Promise<string>;
   onExportTasks?: () => Promise<string | null>;
   onImportTasks?: () => Promise<TaskImportResult | null>;
+  /** Preselect a settings panel when opened from a diagnostic action. */
+  initialPanel?: PanelId;
 }
 
 type PanelId = 'general' | 'advanced' | 'system';
@@ -90,6 +93,7 @@ export function SettingsDialog({
   onResetApiToken,
   onExportTasks,
   onImportTasks,
+  initialPanel = 'general',
 }: Props) {
   const [draft, setDraft] = useState<AppSettings>({
     ...settings,
@@ -131,6 +135,14 @@ export function SettingsDialog({
     postExtractDir: settings.postExtractDir || '',
     postTranscodeEnabled: Boolean(settings.postTranscodeEnabled),
     postTranscodeTarget: settings.postTranscodeTarget || 'mp4',
+    postTranscodeHardware: settings.postTranscodeHardware === 'off' ? 'off' : 'auto',
+    pluginsRequireSignature: Boolean(settings.pluginsRequireSignature),
+    pluginsTrustedKeys: settings.pluginsTrustedKeys || '',
+    workflowsEnabled: settings.workflowsEnabled !== false,
+    workflowCommandWhitelist: settings.workflowCommandWhitelist || '',
+    remoteAccessEnabled: Boolean(settings.remoteAccessEnabled),
+    remoteAccessPort: settings.remoteAccessPort || 37281,
+    remoteAccessAllowPublic: Boolean(settings.remoteAccessAllowPublic),
     cleanupEnabled: Boolean(settings.cleanupEnabled),
     cleanupRetentionDays: settings.cleanupRetentionDays ?? 30,
     cleanupDeleteFiles: Boolean(settings.cleanupDeleteFiles),
@@ -144,7 +156,7 @@ export function SettingsDialog({
     language: settings.language || 'zh',
     reduceTransparency: Boolean(settings.reduceTransparency),
   });
-  const [panel, setPanel] = useState<PanelId>('general');
+  const [panel, setPanel] = useState<PanelId>(initialPanel);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [proxyTestBusy, setProxyTestBusy] = useState(false);
@@ -155,6 +167,7 @@ export function SettingsDialog({
   const [auditEntries, setAuditEntries] = useState<ApiAuditEntry[] | null>(null);
   const [webhookDeliveries, setWebhookDeliveries] = useState<WebhookDeliveryInfo[] | null>(null);
   const [pluginList, setPluginList] = useState<PluginInfo[] | null>(null);
+  const [pluginAudit, setPluginAudit] = useState<PluginAuditEntry[] | null>(null);
   const [automationBusy, setAutomationBusy] = useState<string | null>(null);
   const [automationMessage, setAutomationMessage] = useState<string | null>(null);
 
@@ -172,6 +185,14 @@ export function SettingsDialog({
       .listPlugins()
       .then((rows) => setPluginList(rows))
       .catch(() => setPluginList([]));
+  };
+
+  const reloadPluginAudit = () => {
+    if (!window.localdm?.listPluginAudit) return;
+    void window.localdm
+      .listPluginAudit(80)
+      .then((rows) => setPluginAudit(rows))
+      .catch(() => setPluginAudit([]));
   };
 
   const proxyDisplay = useMemo(
@@ -268,6 +289,14 @@ export function SettingsDialog({
         postExtractDir: (draft.postExtractDir || '').trim(),
         postTranscodeEnabled: Boolean(draft.postTranscodeEnabled),
         postTranscodeTarget: draft.postTranscodeTarget || 'mp4',
+        postTranscodeHardware: draft.postTranscodeHardware === 'off' ? 'off' : 'auto',
+        pluginsRequireSignature: Boolean(draft.pluginsRequireSignature),
+        pluginsTrustedKeys: (draft.pluginsTrustedKeys || '').trim(),
+        workflowsEnabled: draft.workflowsEnabled !== false,
+        workflowCommandWhitelist: (draft.workflowCommandWhitelist || '').trim(),
+        remoteAccessEnabled: Boolean(draft.remoteAccessEnabled),
+        remoteAccessPort: clampInt(Number(draft.remoteAccessPort) || 37281, 1024, 65535, 37281),
+        remoteAccessAllowPublic: Boolean(draft.remoteAccessAllowPublic),
         cleanupEnabled: Boolean(draft.cleanupEnabled),
         cleanupRetentionDays: clampInt(Number(draft.cleanupRetentionDays) || 30, 1, 3650, 30),
         cleanupDeleteFiles: Boolean(draft.cleanupDeleteFiles),
@@ -493,20 +522,37 @@ export function SettingsDialog({
                     </span>
                   </label>
                   {draft.postTranscodeEnabled && (
-                    <label className="field">
-                      <span>转码目标</span>
-                      <select
-                        className="input"
-                        value={draft.postTranscodeTarget || 'mp4'}
-                        onChange={(event) =>
-                          update('postTranscodeTarget', event.target.value as AppSettings['postTranscodeTarget'])
-                        }
-                      >
-                        <option value="mp4">视频 → MP4（H.264 + AAC）</option>
-                        <option value="mp3">提取音频 → MP3</option>
-                        <option value="m4a">提取音频 → M4A（AAC）</option>
-                      </select>
-                    </label>
+                    <>
+                      <label className="field">
+                        <span>转码预设</span>
+                        <select
+                          className="input"
+                          value={draft.postTranscodeTarget || 'mp4'}
+                          onChange={(event) =>
+                            update('postTranscodeTarget', event.target.value as AppSettings['postTranscodeTarget'])
+                          }
+                        >
+                          {TRANSCODE_PRESETS.map((preset) => (
+                            <option key={preset.target} value={preset.target}>
+                              {preset.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>编码硬件加速</span>
+                        <select
+                          className="input"
+                          value={draft.postTranscodeHardware === 'off' ? 'off' : 'auto'}
+                          onChange={(event) =>
+                            update('postTranscodeHardware', event.target.value === 'off' ? 'off' : 'auto')
+                          }
+                        >
+                          <option value="auto">自动（优先 NVENC / QSV / AMF，失败回退 CPU）</option>
+                          <option value="off">关闭（始终使用 CPU 编码）</option>
+                        </select>
+                      </label>
+                    </>
                   )}
                   <label className="check">
                     <input
@@ -1463,6 +1509,63 @@ export function SettingsDialog({
                 </section>
 
                 <section className="group">
+                  <div className="group-title">{t('工作流与局域网远程访问')}</div>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={draft.workflowsEnabled !== false}
+                      onChange={(event) => update('workflowsEnabled', event.target.checked)}
+                    />
+                    <span>
+                      {t('启用自动化工作流引擎')}
+                      <em>{t('（监听任务完成/失败事件，每 15 秒检查定时与文件夹触发；工作流在侧栏「自动化工作流」中管理）')}</em>
+                    </span>
+                  </label>
+                  <label className="field">
+                    <span>{t('工作流 run_command 命令白名单（每行一个可执行文件的绝对路径）')}</span>
+                    <textarea
+                      className="input mono"
+                      rows={2}
+                      value={draft.workflowCommandWhitelist || ''}
+                      onChange={(event) => update('workflowCommandWhitelist', event.target.value)}
+                      placeholder={'C:\\Windows\\System32\\notepad.exe'}
+                    />
+                  </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.remoteAccessEnabled)}
+                      onChange={(event) => update('remoteAccessEnabled', event.target.checked)}
+                    />
+                    <span>
+                      {t('开启局域网远程访问与手机扫码配对')}
+                      <em>{t('（独立端口仅监听局域网；保存后立即生效。二维码与令牌在侧栏「手机扫码配对」中生成）')}</em>
+                    </span>
+                  </label>
+                  <div className="grid-2">
+                    <label className="field">
+                      <span>{t('远程访问端口（1024–65535）')}</span>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={draft.remoteAccessPort ?? 37281}
+                        onChange={(event) => update('remoteAccessPort', Number(event.target.value))}
+                      />
+                    </label>
+                    <label className="check" style={{ alignSelf: 'end', marginBottom: 8 }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draft.remoteAccessAllowPublic)}
+                        onChange={(event) => update('remoteAccessAllowPublic', event.target.checked)}
+                      />
+                      <span>{t('允许公网来源访问（默认只允许私网/回环地址，开启前请确认网络环境）')}</span>
+                    </label>
+                  </div>
+                </section>
+
+                <section className="group">
                   <div className="group-title">自动化：Webhook 与插件</div>
                   <label className="field">
                     <span>Webhook 地址（http/https，留空关闭）</span>
@@ -1624,7 +1727,7 @@ export function SettingsDialog({
                                 </span>
                               </label>
                               <span className="field-hint" style={{ margin: 0 }}>
-                                运行 {plugin.runCount ?? 0} · 失败 {plugin.failureCount ?? 0}
+                                签名 {plugin.signatureStatus === 'valid' ? '有效' : plugin.signatureStatus === 'invalid' ? '无效' : plugin.signatureStatus === 'untrusted' ? '未受信任' : '未签名'} · 运行 {plugin.runCount ?? 0} · 失败 {plugin.failureCount ?? 0}
                               </span>
                             </div>
                             {(plugin.error || plugin.lastError) && (
@@ -1637,6 +1740,50 @@ export function SettingsDialog({
                                 {plugin.logs.slice(-3).join('\n')}
                               </div>
                             ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.pluginsRequireSignature)}
+                      onChange={(event) => update('pluginsRequireSignature', event.target.checked)}
+                    />
+                    <span>
+                      要求所有插件必须通过签名校验才允许加载
+                      <em>（启用后，未签名或公钥不受信任的插件会被拒绝并记入审计日志；签名无效的插件始终拒绝）</em>
+                    </span>
+                  </label>
+                  <label className="field">
+                    <span>受信任的插件公钥指纹（每行一个，SHA-256 SPKI 十六进制或 Base64；详见插件目录说明）</span>
+                    <textarea
+                      className="input mono"
+                      rows={2}
+                      value={draft.pluginsTrustedKeys || ''}
+                      onChange={(event) => update('pluginsTrustedKeys', event.target.value)}
+                      placeholder="每行一个公钥指纹"
+                    />
+                  </label>
+                  <div className="field">
+                    <div className="dir-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span>插件加载与调用审计日志</span>
+                      <AppButton variant="glass" size="sm" icon={<Icon name="refresh" size={13} />} onClick={reloadPluginAudit}>
+                        刷新审计
+                      </AppButton>
+                    </div>
+                    {pluginAudit === null ? (
+                      <span className="field-hint">点击「刷新审计」查看最近的加载、启用、停用、调用与签名拦截记录。</span>
+                    ) : pluginAudit.length === 0 ? (
+                      <span className="field-hint">暂无审计记录。</span>
+                    ) : (
+                      <div className="audit-list" style={{ maxHeight: 160, overflowY: 'auto' }}>
+                        {pluginAudit.map((entry, index) => (
+                          <div key={`${entry.ts}-${index}`} className="mono" style={{ fontSize: 11, padding: '2px 0' }}>
+                            {new Date(entry.ts).toLocaleString()} · [{entry.action}] {entry.pluginId}
+                            {entry.detail ? ` · ${entry.detail}` : ''}
                           </div>
                         ))}
                       </div>

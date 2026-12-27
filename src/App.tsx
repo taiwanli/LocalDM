@@ -13,6 +13,9 @@ import { OnboardingDialog } from './components/OnboardingDialog';
 import { SubscriptionsDialog } from './components/SubscriptionsDialog';
 import { DuplicatesDialog } from './components/DuplicatesDialog';
 import { RulesDialog } from './components/RulesDialog';
+import { WorkflowsDialog } from './components/WorkflowsDialog';
+import { DiagnosticsDialog } from './components/DiagnosticsDialog';
+import { RemotePairDialog } from './components/RemotePairDialog';
 import { AmbientBackground } from './components/ui/AmbientBackground';
 import { Toast, type NoticeMessage } from './components/ui/Toast';
 import { Icon } from './components/ui/Icon';
@@ -77,6 +80,10 @@ export default function App() {
   const [subsOpen, setSubsOpen] = useState(false);
   const [dupOpen, setDupOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const [workflowsOpen, setWorkflowsOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [remoteOpen, setRemoteOpen] = useState(false);
+  const [settingsPanel, setSettingsPanel] = useState<'general' | 'advanced' | 'system'>('general');
   const noticeTimer = useRef<number | null>(null);
 
   setUiLanguage(bootstrap?.settings.language ?? 'zh');
@@ -436,7 +443,10 @@ export default function App() {
         canResumeAll={canResumeAll}
         canClearFailed={canClearFailed}
         canClearFinished={canClearFinished}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsPanel('general');
+          setSettingsOpen(true);
+        }}
         onOpenAbout={() => setAboutOpen(true)}
       />
       <div className="app-body">
@@ -448,7 +458,13 @@ export default function App() {
           onCategory={setCategory}
           onOpenSubscriptions={() => setSubsOpen(true)}
           onOpenDuplicates={() => setDupOpen(true)}
-          onOpenRules={() => setRulesOpen(true)}
+          onOpenRules={() => {
+            setSettingsPanel('general');
+            setRulesOpen(true);
+          }}
+          onOpenWorkflows={() => setWorkflowsOpen(true)}
+          onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+          onOpenRemote={() => setRemoteOpen(true)}
         />
         <TaskList
           tasks={pagedVisible}
@@ -555,6 +571,42 @@ export default function App() {
             const dir = bootstrap?.about.userDataDir;
             if (dir) void window.localdm?.openPath(`${dir}\\logs\\tasks\\${task.id}.log`);
           }}
+          proxyConfigured={Boolean(bootstrap?.settings.httpProxy)}
+          onRepairTask={async (taskId, action) => {
+            try {
+              await window.localdm?.repairTask(taskId, action);
+              await refreshTasks();
+              showNotice(t('已执行修复并重新排队'));
+            } catch (error: unknown) {
+              showNotice(error instanceof Error ? error.message : String(error), true);
+            }
+          }}
+          onNavigateDiagnostic={(action) => {
+            if (action === 'open_download_dir') {
+              if (bootstrap?.settings.downloadDir) void window.localdm?.openPath(bootstrap.settings.downloadDir);
+              return;
+            }
+            setDetailId(null);
+            setSettingsPanel('advanced');
+            setSettingsOpen(true);
+          }}
+          onCancelPostProcess={async (taskId) => {
+            try {
+              await window.localdm?.cancelPostProcess(taskId);
+              await refreshTasks();
+            } catch (error: unknown) {
+              showNotice(error instanceof Error ? error.message : String(error), true);
+            }
+          }}
+          onRetryPostProcess={async (taskId) => {
+            try {
+              await window.localdm?.retryPostProcess(taskId);
+              await refreshTasks();
+              showNotice(t('已重新开始后处理'));
+            } catch (error: unknown) {
+              showNotice(error instanceof Error ? error.message : String(error), true);
+            }
+          }}
         />
       )}
       {deleteTargets && deleteTargets.length > 0 && (
@@ -593,6 +645,7 @@ export default function App() {
       {settingsOpen && bootstrap && (
         <SettingsDialog
           settings={bootstrap.settings}
+          initialPanel={settingsPanel}
           extensionConnected={extensionStatus === 'ok'}
           extensionHint={bootstrap.about?.extensionPath}
           onOpenLogs={() => {
@@ -649,6 +702,30 @@ export default function App() {
       )}
       {dupOpen && <DuplicatesDialog onClose={() => setDupOpen(false)} />}
       {rulesOpen && <RulesDialog onClose={() => setRulesOpen(false)} />}
+      {workflowsOpen && (
+        <WorkflowsDialog
+          onClose={() => {
+            setWorkflowsOpen(false);
+            void refreshTasks();
+          }}
+          onShowNotice={showNotice}
+        />
+      )}
+      {diagnosticsOpen && (
+        <DiagnosticsDialog
+          onClose={() => setDiagnosticsOpen(false)}
+          onOpenSettings={() => {
+            setDiagnosticsOpen(false);
+            setSettingsPanel('system');
+            setSettingsOpen(true);
+          }}
+          onOpenDownloadDir={() => {
+            if (bootstrap?.settings.downloadDir) void window.localdm?.openPath(bootstrap.settings.downloadDir);
+          }}
+          onShowNotice={showNotice}
+        />
+      )}
+      {remoteOpen && <RemotePairDialog onClose={() => setRemoteOpen(false)} onShowNotice={showNotice} />}
       {onboardingOpen && bootstrap && (
         <OnboardingDialog
           downloadDir={bootstrap.settings.downloadDir}

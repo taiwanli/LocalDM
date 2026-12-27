@@ -12,13 +12,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { Worker } from 'node:worker_threads';
+import { verifyPluginSignature, type PluginSignatureStatus } from './pluginSignature';
 import type { DownloadTask } from '../shared/types';
-import type { PluginInfo } from '../shared/ipc';
+import type { PluginAuditEntry, PluginInfo } from '../shared/ipc';
 
-export const PLUGIN_HOOKS = ['onTaskAdded', 'onTaskCompleted', 'onTaskFailed'] as const;
+export const PLUGIN_HOOKS = ['onTaskAdded', 'onTaskCompleted', 'onTaskFailed', 'onWorkflow'] as const;
 export type PluginHook = (typeof PLUGIN_HOOKS)[number];
 
-export const PLUGIN_PERMISSIONS = ['task:read', 'notify', 'copyTo', 'moveTo'] as const;
+export const PLUGIN_PERMISSIONS = ['task:read', 'notify', 'copyTo', 'moveTo', 'workflow:read'] as const;
 export type PluginPermission = (typeof PLUGIN_PERMISSIONS)[number];
 
 export interface PluginAction {
@@ -36,6 +37,8 @@ interface PluginManifest {
   hooks: PluginHook[];
   permissions: PluginPermission[];
   enabled: boolean;
+  signatureStatus?: PluginSignatureStatus;
+  signerFingerprint?: string;
 }
 
 interface PluginRuntime {
@@ -190,11 +193,76 @@ function pluginWorkerMain(): void {
 
 const WORKER_SOURCE = `(${pluginWorkerMain.toString()})();`;
 
+export interface PluginSecurityOptions {
+  requireSignature?: boolean;
+  trustedKeys?: string;
+}
+
 export class PluginManager {
   private loaded: LoadedPlugin[] = [];
   private readonly runtime = new Map<string, PluginRuntime>();
+  private audit: PluginAuditEntry[] = [];
+  private auditLoaded = false;
+  private security: PluginSecurityOptions = {};
 
-  constructor(private readonly pluginsDir: string) {}
+  constructor(private readonly pluginsDir: string, options: PluginSecurityOptions = {}) {
+    this.security = { ...options };
+  }
+
+  configureSecurity(options: PluginSecurityOptions): void {
+    this.security = { ...this.security, ...options };
+  }
+
+  private auditPath(): string {
+    return path.join(this.pluginsDir, 'audit.log');
+  }
+
+  private loadAudit(): void {
+    if (this.auditLoaded) return;
+    this.auditLoaded = true;
+    try {
+      const raw = fs.readFileSync(this.auditPath(), 'utf8');
+      const entries: PluginAuditEntry[] = [];
+      for (const line of raw.split(/\r?\n/).slice(-300)) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line) as PluginAuditEntry;
+          if (parsed && typeof parsed.ts === 'string' && typeof parsed.action === 'string') entries.push(parsed);
+        } catch {
+          /* skip malformed audit line */
+        }
+      }
+      this.audit = entries.slice(-300);
+    } catch {
+      this.audit = [];
+    }
+  }
+
+  private recordAudit(entry: Omit<PluginAuditEntry, 'ts'>): void {
+    this.loadAudit();
+    const full: PluginAuditEntry = { ts: new Date().toISOString(), ...entry };
+    this.audit = [...this.audit, full].slice(-300);
+    try {
+      this.ensureDir();
+      fs.appendFileSync(this.auditPath(), `${JSON.stringify(full)}\n`, 'utf8');
+    } catch {
+      /* audit log persistence is best effort */
+    }
+  }
+
+  getAuditLog(limit = 100): PluginAuditEntry[] {
+    this.loadAudit();
+    return this.audit.slice(-Math.max(1, Math.min(300, limit))).reverse();
+  }
+
+  clearAuditLog(): void {
+    this.audit = [];
+    try {
+      fs.rmSync(this.auditPath(), { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
 
   ensureDir(): void {
     fs.mkdirSync(this.pluginsDir, { recursive: true });
@@ -254,6 +322,7 @@ export class PluginManager {
 
   reload(): PluginInfo[] {
     this.ensureDir();
+    this.loadAudit();
     const state = this.readState();
     const previousRuntime = new Map(this.runtime);
     this.runtime.clear();
@@ -272,6 +341,9 @@ export class PluginManager {
       const manifestPath = path.join(dir, 'manifest.json');
       if (!fs.existsSync(manifestPath)) continue;
       const id = entry.name.replace(/[^A-Za-z0-9._-]/g, '');
+      let sigStatus: PluginSignatureStatus | undefined;
+      let sigFingerprint: string | undefined;
+      let signatureBlocked = '';
       try {
         const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
         const entryFile = String(raw.entry || 'index.js').trim();
@@ -283,6 +355,30 @@ export class PluginManager {
         if (!fs.existsSync(scriptPath)) throw new Error(`找不到入口文件 ${entryFile}`);
         const code = fs.readFileSync(scriptPath, 'utf8');
         if (code.length > 256 * 1024) throw new Error('插件脚本超过 256 KB 上限');
+        const signature = verifyPluginSignature(
+          code,
+          { signature: raw.signature, publicKey: raw.publicKey },
+          this.security.trustedKeys,
+        );
+        sigStatus = signature.status;
+        sigFingerprint = signature.signerFingerprint;
+        if (signature.status === 'invalid') {
+          signatureBlocked = `插件签名无效：${signature.detail || '签名校验失败'}`;
+        } else if (this.security.requireSignature && signature.status !== 'valid') {
+          signatureBlocked =
+            signature.status === 'unsigned'
+              ? '插件未签名，已按安全策略（要求签名）拒绝加载'
+              : `插件签名未通过信任校验：${signature.detail || ''}`;
+        }
+        if (signatureBlocked) {
+          this.recordAudit({
+            action: 'signature_blocked',
+            pluginId: id,
+            ok: false,
+            detail: signatureBlocked,
+          });
+          throw new Error(signatureBlocked);
+        }
         const hooks = Array.isArray(raw.hooks) ? raw.hooks.filter(isHook) : [];
         if (!hooks.length) throw new Error('manifest.hooks 未声明有效钩子');
         const rawApi = raw.apiVersion === undefined ? 1 : Number(raw.apiVersion);
@@ -310,6 +406,8 @@ export class PluginManager {
           hooks,
           permissions,
           enabled,
+          ...(sigStatus ? { signatureStatus: sigStatus } : {}),
+          ...(sigFingerprint ? { signerFingerprint: sigFingerprint } : {}),
         };
         if (apiVersion === 1) {
           const script = new vm.Script(code, { filename: `plugin:${id}/${entryFile}` });
@@ -332,6 +430,8 @@ export class PluginManager {
             hooks: [],
             permissions: [],
             enabled: false,
+            ...(sigStatus ? { signatureStatus: sigStatus } : {}),
+            ...(sigFingerprint ? { signerFingerprint: sigFingerprint } : {}),
           },
           dir,
           script: null,
@@ -340,6 +440,12 @@ export class PluginManager {
       }
     }
     this.loaded = next;
+    this.recordAudit({
+      action: 'reload',
+      pluginId: '*',
+      ok: true,
+      detail: `loaded=${next.length} blocked=${next.filter((item) => Boolean(item.error)).length}`,
+    });
     return this.list();
   }
 
@@ -354,6 +460,8 @@ export class PluginManager {
         permissions: plugin.manifest.permissions,
         hooks: plugin.manifest.hooks,
         enabled: plugin.manifest.enabled && !plugin.error,
+        ...(plugin.manifest.signatureStatus ? { signatureStatus: plugin.manifest.signatureStatus } : {}),
+        ...(plugin.manifest.signerFingerprint ? { signerFingerprint: plugin.manifest.signerFingerprint } : {}),
         ...(plugin.error ? { error: plugin.error } : {}),
         ...(runtime
           ? {
@@ -375,6 +483,11 @@ export class PluginManager {
     if (plugin.error && enabled) throw new Error(`插件加载失败，无法启用：${plugin.error}`);
     plugin.manifest.enabled = Boolean(enabled);
     this.writeState();
+    this.recordAudit({
+      action: enabled ? 'enable' : 'disable',
+      pluginId: id,
+      ok: true,
+    });
     return this.list();
   }
 
@@ -405,12 +518,13 @@ export class PluginManager {
     };
   }
 
-  private async runV1(plugin: LoadedPlugin, hook: PluginHook, task: DownloadTask): Promise<PluginAction[]> {
+  private async runV1(
+    plugin: LoadedPlugin,
+    hook: PluginHook,
+    context: Record<string, unknown>,
+  ): Promise<PluginAction[]> {
     const actions: PluginAction[] = [];
-    const contextJson = JSON.stringify({
-      hook,
-      task: this.taskSummary(task, true),
-    });
+    const contextJson = JSON.stringify({ hook, ...context });
     const logs: string[] = [];
     const sandbox: Record<string, unknown> = {
       console: {
@@ -464,13 +578,14 @@ export class PluginManager {
     return actions;
   }
 
-  private async runV2(plugin: LoadedPlugin, hook: PluginHook, task: DownloadTask): Promise<PluginAction[]> {
+  private async runV2(
+    plugin: LoadedPlugin,
+    hook: PluginHook,
+    context: Record<string, unknown>,
+  ): Promise<PluginAction[]> {
     const id = plugin.manifest.id;
     const permissions = plugin.manifest.permissions;
-    const ctx = {
-      hook,
-      task: this.taskSummary(task, permissions.includes('task:read')),
-    };
+    const ctx = { hook, ...context };
     const timeoutMs = 3000;
     const result = await new Promise<{
       ok: boolean;
@@ -548,16 +663,80 @@ export class PluginManager {
       try {
         const produced =
           plugin.manifest.apiVersion === 2
-            ? await this.runV2(plugin, hook, task)
-            : await this.runV1(plugin, hook, task);
+            ? await this.runV2(plugin, hook, {
+                task: this.taskSummary(task, plugin.manifest.permissions.includes('task:read')),
+              })
+            : await this.runV1(plugin, hook, { task: this.taskSummary(task, true) });
         actions.push(...produced);
+        this.recordAudit({
+          action: 'run',
+          pluginId: plugin.manifest.id,
+          hook,
+          ok: true,
+          detail: produced.length ? `actions=${produced.length}` : undefined,
+        });
       } catch (error) {
         const message = messageOf(error);
         this.recordRun(plugin.manifest.id, false, message);
+        this.recordAudit({
+          action: 'run',
+          pluginId: plugin.manifest.id,
+          hook,
+          ok: false,
+          detail: message.slice(0, 200),
+        });
         console.error(`[plugins] ${plugin.manifest.id} ${hook} failed:`, message);
       }
     }
     return actions;
+  }
+
+  /** Execute one plugin's onWorkflow hook for a workflow action; only notify actions are returned. */
+  async runWorkflowHook(
+    pluginId: string,
+    data: Record<string, unknown>,
+  ): Promise<{ pluginId: string; notices: string[]; logs: string[] }> {
+    const plugin = this.loaded.find((item) => item.manifest.id === pluginId);
+    if (!plugin) throw new Error(`插件不存在：${pluginId}`);
+    if (plugin.error) throw new Error(`插件加载失败：${plugin.error}`);
+    if (!plugin.manifest.enabled) throw new Error(`插件未启用：${pluginId}`);
+    if (!plugin.manifest.hooks.includes('onWorkflow')) {
+      throw new Error(`插件 ${pluginId} 未在 manifest.hooks 中声明 onWorkflow 钩子`);
+    }
+    try {
+      const context =
+        plugin.manifest.apiVersion === 2
+          ? {
+              workflow: plugin.manifest.permissions.includes('workflow:read') ? data : undefined,
+              permissions: plugin.manifest.permissions,
+            }
+          : { workflow: data };
+      const produced =
+        plugin.manifest.apiVersion === 2
+          ? await this.runV2(plugin, 'onWorkflow', context)
+          : await this.runV1(plugin, 'onWorkflow', context);
+      const notices = produced.map((action) => action.notify).filter((value): value is string => Boolean(value));
+      const logs = this.getLogs(pluginId).slice(-5);
+      this.recordAudit({
+        action: 'run',
+        pluginId,
+        hook: 'onWorkflow',
+        ok: true,
+        detail: notices.join(' / ').slice(0, 200) || undefined,
+      });
+      return { pluginId, notices, logs };
+    } catch (error) {
+      const message = messageOf(error);
+      this.recordRun(pluginId, false, message);
+      this.recordAudit({
+        action: 'run',
+        pluginId,
+        hook: 'onWorkflow',
+        ok: false,
+        detail: message.slice(0, 200),
+      });
+      throw error;
+    }
   }
 }
 

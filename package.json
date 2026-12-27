@@ -1,6 +1,6 @@
 {
   "name": "localdm",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "private": true,
   "description": "LocalDM — open-source multi-thread download manager for Windows",
   "main": "dist-electron/electron/main.js",
@@ -41,6 +41,7 @@
     "appId": "app.localdm.desktop",
     "productName": "LocalDM",
     "copyright": "LocalDM personal use",
+    "electronDist": "node_modules/electron/dist",
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -97,7 +98,8 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "deleteAppDataOnUninstall": false
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "LocalDM-Setup-${version}.${ext}"
     },
     "portable": {
       "artifactName": "LocalDM-${version}-portable.exe"
@@ -106,11 +108,13 @@
   "dependencies": {
     "glisse": "1.0.2",
     "motion": "15.0.3",
+    "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.4.0",

@@ -53,6 +53,7 @@ run('npx', [
   'scripts/smoke-v13.ts',
   'scripts/smoke-v17.ts',
   'scripts/smoke-v20.ts',
+  'scripts/smoke-v22.ts',
   'scripts/local-test-server.ts',
   '--outDir',
   'dist-smoke',
@@ -92,5 +93,6 @@ run('node', ['dist-smoke/scripts/smoke-v12.js']);
 run('node', ['dist-smoke/scripts/smoke-v13.js']);
 run('node', ['dist-smoke/scripts/smoke-v17.js']);
 run('node', ['dist-smoke/scripts/smoke-v20.js']);
+run('node', ['dist-smoke/scripts/smoke-v22.js']);
 console.log('smoke-all: OK');
 void tsx;

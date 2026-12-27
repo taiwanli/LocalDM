@@ -4,6 +4,7 @@ import { MEDIA_QUALITY_LABELS, STATUS_LABELS, TASK_PRIORITY_LABELS } from '@shar
 import type { ChecksumStatus } from '@shared/types';
 import type { TrafficSample } from '@shared/ipc';
 import { friendlyTaskError, taskLogHint } from '@shared/errorMessages';
+import { diagnoseTaskFailure, type DiagnosticActionId } from '@shared/diagnostics';
 import { SegmentedControl } from 'glisse';
 import { formatBytes, formatEta, formatSpeed, percent } from '../utils/format';
 import { t } from '../i18n';
@@ -25,6 +26,12 @@ interface Props {
   onCopyError?: (text: string) => void;
   onCopyText?: (text: string) => void;
   onOpenTaskLog?: (task: DownloadTask) => void;
+  /** Whether the app currently has an HTTP proxy configured (used for diagnosis). */
+  proxyConfigured?: boolean;
+  onRepairTask?: (taskId: string, action: 'retry' | 'retry_no_proxy' | 'switch_mirror') => Promise<unknown> | void;
+  onNavigateDiagnostic?: (action: DiagnosticActionId) => void;
+  onCancelPostProcess?: (taskId: string) => Promise<unknown> | void;
+  onRetryPostProcess?: (taskId: string) => Promise<unknown> | void;
   /** Recent speed samples for this task (oldest → newest). */
   speedSamples?: TrafficSample[];
 }
@@ -60,6 +67,11 @@ export function TaskDetailDialog({
   onCopyError,
   onCopyText,
   onOpenTaskLog,
+  proxyConfigured = false,
+  onRepairTask,
+  onNavigateDiagnostic,
+  onCancelPostProcess,
+  onRetryPostProcess,
   speedSamples = [],
 }: Props) {
   const [tab, setTab] = useState<Tab>('status');
@@ -75,6 +87,9 @@ export function TaskDetailDialog({
     task.mediaKind === 'magnet' ||
     /\.(m3u8|mpd)(\?|$)/i.test(task.url);
   const pct = percent(task.doneBytes, task.totalBytes, task.status);
+  const diagnosis = diagnoseTaskFailure(task, { proxyConfigured });
+  const runningPostStep = task.postProcessSteps?.find((step) => step.status === 'running');
+  const failedPostStep = task.postProcessSteps?.find((step) => step.status === 'error' || step.status === 'cancelled');
 
   useEffect(() => {
     setLimitDraft(String(task.speedLimitBps ?? 0));
@@ -172,8 +187,13 @@ export function TaskDetailDialog({
             </div>
             {task.error || task.status === 'failed' ? (
               <div className="err-box">
-                <div className="err-title">提示</div>
-                <div className="err-msg">{friendlyTaskError(task.error)}</div>
+                <div className="err-title">
+                  {diagnosis ? `${t('诊断')}：${t(diagnosis.title)}` : t('提示')}
+                </div>
+                <div className="err-msg">{diagnosis ? t(diagnosis.reason) : friendlyTaskError(task.error)}</div>
+                {diagnosis && task.error && (
+                  <div className="hint">{friendlyTaskError(task.error)}</div>
+                )}
                 <div className="hint">
                   {onOpenTaskLog ? (
                     <button type="button" className="log-link" onClick={() => onOpenTaskLog(task)}>
@@ -189,7 +209,35 @@ export function TaskDetailDialog({
                   </div>
                 )}
                 <div className="err-actions">
-                  {onRetryNow && (
+                  {diagnosis?.actions.map((action) => {
+                    if (action.kind === 'auto') {
+                      if (!onRepairTask) return null;
+                      return (
+                        <AppButton
+                          key={action.id}
+                          variant={action.id === diagnosis.actions.find((a) => a.kind === 'auto')?.id ? 'primary' : 'glass'}
+                          size="md"
+                          icon={<Icon name={action.id === 'switch_mirror' ? 'duplicate' : 'refresh'} size={14} />}
+                          onClick={() => void onRepairTask(task.id, action.id as 'retry' | 'retry_no_proxy' | 'switch_mirror')}
+                        >
+                          {t(action.label)}
+                        </AppButton>
+                      );
+                    }
+                    if (!onNavigateDiagnostic) return null;
+                    return (
+                      <AppButton
+                        key={action.id}
+                        variant="glass"
+                        size="md"
+                        icon={<Icon name={action.id === 'open_download_dir' ? 'folderOpen' : 'settings'} size={14} />}
+                        onClick={() => onNavigateDiagnostic(action.id)}
+                      >
+                        {t(action.label)}
+                      </AppButton>
+                    );
+                  })}
+                  {!diagnosis && onRetryNow && (
                     <AppButton
                       variant="primary"
                       size="md"
@@ -199,7 +247,7 @@ export function TaskDetailDialog({
                       {t('立即重试')}
                     </AppButton>
                   )}
-                  {onResume && !onRetryNow && (
+                  {!diagnosis && onResume && !onRetryNow && (
                     <AppButton
                       variant="primary"
                       size="md"
@@ -226,7 +274,7 @@ export function TaskDetailDialog({
                       icon={<Icon name="copy" size={14} />}
                       onClick={() =>
                         onCopyError(
-                          `${friendlyTaskError(task.error)}\n${task.error}\n${taskLogHint(task.id)}`,
+                          `${diagnosis ? `${diagnosis.title}：${diagnosis.reason}\n` : ''}${friendlyTaskError(task.error)}\n${task.error}\n${taskLogHint(task.id)}`,
                         )
                       }
                     >
@@ -236,6 +284,24 @@ export function TaskDetailDialog({
                 </div>
               </div>
             ) : null}
+            {runningPostStep && (
+              <div className="post-progress-wrap post-progress-status">
+                <span className="hint">
+                  后处理：{t(runningPostStep.detail)} {Math.round(runningPostStep.percent ?? 0)}%
+                </span>
+                <div className="post-progress-track">
+                  <div
+                    className="post-progress-fill"
+                    style={{ width: `${Math.max(0, Math.min(100, runningPostStep.percent ?? 0))}%` }}
+                  />
+                </div>
+                {onCancelPostProcess && (
+                  <AppButton variant="quiet" size="sm" tone="danger" onClick={() => void onCancelPostProcess(task.id)}>
+                    取消
+                  </AppButton>
+                )}
+              </div>
+            )}
             {speedSamples.length > 1 && (
               <div className="speed-chart">
                 <div className="k">
@@ -517,10 +583,56 @@ export function TaskDetailDialog({
               <div className="hash-box" style={{ marginTop: 10 }}>
                 <div className="hash-head">
                   <span className="k">后处理记录</span>
+                  {runningPostStep && (
+                    <span className="hash-state">
+                      进行中 {Math.round(runningPostStep.percent ?? 0)}%
+                      {runningPostStep.hardware ? ' · 硬件编码' : ''}
+                    </span>
+                  )}
                 </div>
+                {runningPostStep && (
+                  <div className="post-progress-wrap">
+                    <div className="post-progress-track">
+                      <div
+                        className="post-progress-fill"
+                        style={{ width: `${Math.max(0, Math.min(100, runningPostStep.percent ?? 0))}%` }}
+                      />
+                    </div>
+                    {onCancelPostProcess && (
+                      <AppButton
+                        variant="quiet"
+                        size="sm"
+                        tone="danger"
+                        icon={<Icon name="close" size={12} />}
+                        onClick={() => void onCancelPostProcess(task.id)}
+                      >
+                        取消转码
+                      </AppButton>
+                    )}
+                  </div>
+                )}
+                {failedPostStep && !runningPostStep && onRetryPostProcess && (
+                  <div className="post-progress-wrap">
+                    <span className="hint">
+                      后处理未完成：{failedPostStep.detail}
+                    </span>
+                    <AppButton
+                      variant="glass"
+                      size="sm"
+                      icon={<Icon name="refresh" size={12} />}
+                      onClick={() => void onRetryPostProcess(task.id)}
+                    >
+                      重试后处理
+                    </AppButton>
+                  </div>
+                )}
                 {task.postProcessSteps.map((step, index) => (
                   <div key={`${step.at}-${index}`} className="hash-expect" style={{ display: 'block', wordBreak: 'break-all' }}>
-                    <span className="mono">[{step.kind}] {step.status} · {step.detail}</span>
+                    <span className="mono">
+                      [{step.kind}] {step.status}
+                      {step.status === 'running' && step.percent != null ? ` ${Math.round(step.percent)}%` : ''}
+                      {step.hardware ? ' · GPU' : ''} · {step.detail}
+                    </span>
                     {step.output ? <div className="hash-val mono">{step.output}</div> : null}
                   </div>
                 ))}

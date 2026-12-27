@@ -256,11 +256,21 @@ export interface SourceSwitchRecord {
   reason: string;
 }
 
+/** Post-download ffmpeg presets (video presets all output .mp4; audio presets output mp3/m4a). */
+export type TranscodeTarget = 'mp4' | 'mp4-h265' | 'mp4-720p' | 'mp4-1080p' | 'mp3' | 'm4a';
+export type TranscodeHardwareMode = 'auto' | 'off';
+
 export interface PostProcessStep {
   kind: 'extract' | 'transcode';
-  status: 'done' | 'skipped' | 'error';
+  status: 'running' | 'done' | 'skipped' | 'error' | 'cancelled';
   detail: string;
   output?: string;
+  /** Stable id used to update a running step in place. */
+  jobId?: string;
+  /** 0–100 while running. */
+  percent?: number;
+  /** Encoder name actually used (e.g. libx264, h264_nvenc). */
+  hardware?: string;
   at: string;
 }
 
@@ -332,6 +342,8 @@ export interface DownloadTask {
   ruleName?: string;
   /** Validated fallback mirror URLs (aria2 multi-source route). */
   mirrorUrls?: string[];
+  /** When true this task ignores the configured HTTP proxy (used by one-click repair). */
+  bypassProxy?: boolean;
   /** BitTorrent file selection (aria2 select-file syntax, e.g. "1,3-5"; empty = all). */
   btSelectFiles?: string;
   /** Per-task seeding policy overrides. */
@@ -500,8 +512,24 @@ export interface AppSettings {
   postExtractDir: string;
   /** Automatically run ffmpeg on completed media files. */
   postTranscodeEnabled: boolean;
-  /** Post-process transcode target: video mp4 or audio mp3/m4a. */
-  postTranscodeTarget: 'mp4' | 'mp3' | 'm4a';
+  /** Post-process transcode target: video mp4 presets or audio mp3/m4a. */
+  postTranscodeTarget: TranscodeTarget;
+  /** ffmpeg video encoder selection: auto detects NVENC/QSV/AMF, off forces software. */
+  postTranscodeHardware: TranscodeHardwareMode;
+  /** Require a valid Ed25519 plugin signature before a plugin is allowed to run. */
+  pluginsRequireSignature: boolean;
+  /** Trusted plugin signing keys: one SHA-256 fingerprint (hex or base64) per line; empty = accept any valid self-signed key. */
+  pluginsTrustedKeys: string;
+  /** Enable automation workflows (rules + plugins + webhooks + post-processing pipelines). */
+  workflowsEnabled: boolean;
+  /** Executable paths (one per line) that workflow run_command steps may invoke. */
+  workflowCommandWhitelist: string;
+  /** Enable the LAN pairing server for phone remote control. */
+  remoteAccessEnabled: boolean;
+  /** LAN pairing server port. */
+  remoteAccessPort: number;
+  /** Allow remote access tokens from non-private IPs (default false = LAN only). */
+  remoteAccessAllowPublic: boolean;
   /** Periodically remove completed/cancelled tasks older than cleanupRetentionDays. */
   cleanupEnabled: boolean;
   cleanupRetentionDays: number;
@@ -622,6 +650,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
   postExtractDir: '',
   postTranscodeEnabled: false,
   postTranscodeTarget: 'mp4',
+  postTranscodeHardware: 'auto',
+  pluginsRequireSignature: false,
+  pluginsTrustedKeys: '',
+  workflowsEnabled: true,
+  workflowCommandWhitelist: '',
+  remoteAccessEnabled: false,
+  remoteAccessPort: 37281,
+  remoteAccessAllowPublic: false,
   cleanupEnabled: false,
   cleanupRetentionDays: 30,
   cleanupDeleteFiles: false,

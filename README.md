@@ -45,6 +45,12 @@
 - **Windows 深度集成（v1.3.0）**：任务栏缩略图按钮（暂停 / 恢复 / 打开目录）、Jump List 快捷任务、可配置全局快捷键
 - **代理测试与按域名分流（v1.3.0）**：设置中可测试代理延迟与出口 IP，并配置不走代理的域名列表
 - **API 安全增强（v1.3.0）**：设置中可重置 API Token、开启只读模式并查看访问审计（`apiAudit` 最多保留 50 条）
+- **下载诊断中心与一键修复（v2.2.0）**：按错误特征归类 HTTP 403/404/429、代理、DNS、超时、磁盘不足、工具缺失、校验失败等原因；失败任务可一键“重新下载 / 关闭代理重试 / 切换镜像重试”，侧栏提供环境体检与脱敏诊断包
+- **媒体后处理工作台（v2.2.0）**：6 个转码预设（MP4 H.264、H.265、720p、1080p、MP3、M4A），自动探测 NVENC / QSV / AMF 硬件编码并支持回退软件编码；任务详情显示真实 ffmpeg 进度，可取消与重试
+- **自动化工作流 3.0（v2.2.0）**：按任务完成/失败、定时计划或监听文件夹触发；支持分类/扩展名/大小/文件名/规则条件；动作涵盖解压、转码、复制、移动、Webhook（HMAC 签名）、插件 `onWorkflow` 钩子、桌面通知与白名单命令；保存运行历史并支持导入导出与试运行
+- **插件签名与审计（v2.2.0）**：校验 Ed25519 / Ed448 / RSA / ECDSA 插件签名，按受信任公钥指纹固定信任根（配置无效时默认拒绝）；插件加载、执行与拦截写入 `audit.log`
+- **手机扫码配对与局域网远程访问（v2.2.0）**：可选开启局域网 HTTP 服务，一次性配对码换取 `read` / `add` / `manage` 分级令牌；令牌仅以 SHA-256 哈希持久化，默认拒绝公网来源、跨站 Origin 与非本机 Host，并带配对限流与访问审计
+- **基础工程升级（v2.2.0）**：任务记录优先存入 SQLite（`node:sqlite`，旧 `tasks-state.json` 首次迁移并保留 `.bak`，损坏数据库自动隔离重建）；任务列表超过 80 条时启用虚拟滚动；CI 新增 macOS / Linux 构建验证任务
 - **Electron 端到端测试（v1.3.0）**：`npm run e2e` 通过 CDP 驱动真实 Electron 窗口验证桥接、设置持久化、API 只读与 UI 弹窗
 
 ## 系统要求
@@ -62,10 +68,10 @@
 
 从 [Releases](https://github.com/taiwanli/LocalDM/releases) 下载：
 
-- `LocalDM Setup x.y.z.exe` — NSIS 安装版
+- `LocalDM-Setup-x.y.z.exe` — NSIS 安装版（统一文件名）
 - `LocalDM-x.y.z-portable.exe` — 便携版
 
-SmartScreen 提示时选择「更多信息 → 仍要运行」。
+SmartScreen 提示时选择「更多信息 → 仍要运行」。仓库 Secrets 配置 `WIN_CSC_LINK`（Base64 PFX 或证书地址）与 `WIN_CSC_KEY_PASSWORD` 后，Release 工作流会通过 electron-builder 自动为安装包签名；未配置时按无签名构建。
 
 安装包会在 `resources/bin` 附带可用的 `yt-dlp.exe` / `ffmpeg.exe` / `aria2c.exe`（若构建时源目录存在）。
 
@@ -261,7 +267,7 @@ React renderer (IPC)
 
 ## 持续集成
 
-GitHub Actions 在 push / PR 时于 Windows 运行 `npm ci` → `typecheck` → `smoke`。状态见 README 顶部 CI badge。
+GitHub Actions 在 push / PR 时于 Windows 运行 `npm ci` → `typecheck` → `smoke`，并在 Ubuntu / macOS 上运行 `typecheck` → `build` 做跨平台构建验证。状态见 README 顶部 CI badge。
 
 推送 `v*` 标签（或手动触发 Release 工作流）会依次执行类型检查、smoke、Windows 打包，生成 `SHA256SUMS.txt` 并创建 GitHub Release；标签中包含 `-`（如 `v1.3.0-beta.1`）时自动标记为预发布版本，对应应用内「预发布」更新通道。
 

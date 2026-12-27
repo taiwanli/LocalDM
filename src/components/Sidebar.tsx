@@ -15,6 +15,9 @@ interface Props {
   onOpenSubscriptions?: () => void;
   onOpenDuplicates?: () => void;
   onOpenRules?: () => void;
+  onOpenWorkflows?: () => void;
+  onOpenDiagnostics?: () => void;
+  onOpenRemote?: () => void;
 }
 
 const BUCKETS: { id: StatusBucket; label: string; icon: IconName }[] = [
@@ -43,6 +46,9 @@ export function Sidebar({
   onOpenSubscriptions,
   onOpenDuplicates,
   onOpenRules,
+  onOpenWorkflows,
+  onOpenDiagnostics,
+  onOpenRemote,
 }: Props) {
   return (
     <aside className="sidebar-slot">
@@ -103,13 +109,19 @@ export function Sidebar({
           );
         })}
 
-        {(onOpenSubscriptions || onOpenDuplicates || onOpenRules) && (
+        {(onOpenSubscriptions || onOpenDuplicates || onOpenRules || onOpenWorkflows || onOpenDiagnostics || onOpenRemote) && (
           <>
             <div className="section-label">{t('工具')}</div>
             {onOpenRules && (
               <button type="button" className="side-item" onClick={onOpenRules}>
                 <Icon name="sparkles" size={16} className="side-icon" />
                 <span className="side-label">{t('下载规则')}</span>
+              </button>
+            )}
+            {onOpenWorkflows && (
+              <button type="button" className="side-item" onClick={onOpenWorkflows}>
+                <Icon name="refresh" size={16} className="side-icon" />
+                <span className="side-label">{t('自动化工作流')}</span>
               </button>
             )}
             {onOpenSubscriptions && (
@@ -122,6 +134,18 @@ export function Sidebar({
               <button type="button" className="side-item" onClick={onOpenDuplicates}>
                 <Icon name="duplicate" size={16} className="side-icon" />
                 <span className="side-label">{t('重复文件清理')}</span>
+              </button>
+            )}
+            {onOpenDiagnostics && (
+              <button type="button" className="side-item" onClick={onOpenDiagnostics}>
+                <Icon name="alert" size={16} className="side-icon" />
+                <span className="side-label">{t('下载诊断中心')}</span>
+              </button>
+            )}
+            {onOpenRemote && (
+              <button type="button" className="side-item" onClick={onOpenRemote}>
+                <Icon name="layers" size={16} className="side-icon" />
+                <span className="side-label">{t('手机扫码配对')}</span>
               </button>
             )}
           </>

@@ -50,6 +50,19 @@ import {
 } from './btTrackers';
 import { parseSiteHeaders } from '../shared/siteHeaders';
 import { PluginManager, applyPluginFileActions, type PluginHook } from './plugins';
+import { WorkflowStore } from './workflowStore';
+import { WorkflowEngine } from './workflowEngine';
+import { RemoteAccessServer } from './remoteAccess';
+import { runEnvironmentDiagnostics } from './diagnostics';
+import { closeTaskDatabase } from './engine/taskPersistence';
+import { isTranscodeTarget } from '../shared/mediaPresets';
+import { diagnoseTaskFailure, type DiagnosticsReport } from '../shared/diagnostics';
+import type {
+  RemoteAccessStatus,
+  RemotePairingPayload,
+  RemoteScope,
+} from '../shared/remote';
+import type { Workflow, WorkflowRun } from '../shared/workflows';
 import {
   deliverWebhook,
   eventEnabled,
@@ -204,10 +217,14 @@ function handleTaskSettled(task: DownloadTask, _previousStatus: TaskStatus | und
   else if (task.status === 'paused') dispatchWebhookEvent('paused', task);
   else if (task.status === 'cancelled') dispatchWebhookEvent('cancelled', task);
   if (task.status !== 'completed') {
-    if (task.status === 'failed') void runPluginHook('onTaskFailed', task);
+    if (task.status === 'failed') {
+      void runPluginHook('onTaskFailed', task);
+      runWorkflowsForTask(task, 'task_failed');
+    }
     return;
   }
   void runPluginHook('onTaskCompleted', task);
+  runWorkflowsForTask(task, 'task_completed');
   const settings = currentSettings();
   const mismatch = task.checksumStatus === 'mismatch';
   if (settings.notifyOnComplete && task.duplicateCount && task.duplicateCount > 0 && Notification.isSupported()) {
@@ -425,15 +442,120 @@ function startWebhookOutboxTimer(): void {
 }
 
 let pluginManagerInstance: PluginManager | null = null;
+let pluginSecurityKey = '';
+let workflowStoreInstance: WorkflowStore | null = null;
+let workflowEngineInstance: WorkflowEngine | null = null;
+let remoteAccessInstance: RemoteAccessServer | null = null;
+function workflowStore(): WorkflowStore {
+  if (!workflowStoreInstance) workflowStoreInstance = new WorkflowStore(userDataDir());
+  return workflowStoreInstance;
+}
+function workflowEngine(): WorkflowEngine {
+  if (!workflowEngineInstance) {
+    workflowEngineInstance = new WorkflowEngine({
+      store: workflowStore(),
+      getSettings: () => loadSettings(),
+      ffmpegPath: () => resolveToolPath('ffmpeg', toolResolveOptions(loadSettings())).path,
+      notify: (title, body) => {
+        if (!Notification.isSupported()) return;
+        try {
+          new Notification({ title: title || `${APP_NAME} 工作流`, body }).show();
+        } catch {
+          /* ignore */
+        }
+      },
+      pluginManager: getPluginManager(),
+    });
+  }
+  return workflowEngineInstance;
+}
+function remoteAccess(): RemoteAccessServer {
+  if (!remoteAccessInstance) {
+    remoteAccessInstance = new RemoteAccessServer({
+      userDataDir: userDataDir(),
+      getSettings: () => loadSettings(),
+      getTasks: () => taskRunner?.list() || [],
+      addTask: async (input) => {
+        if (!taskRunner) throw new Error('下载引擎尚未就绪');
+        const task = await taskRunner.createTask({ url: input.url, title: input.title, startPaused: input.startPaused });
+        broadcastTasks();
+        return task;
+      },
+      pauseTask: async (id) => {
+        if (!taskRunner) throw new Error('下载引擎尚未就绪');
+        await taskRunner.pause(id);
+        broadcastTasks();
+      },
+      resumeTask: async (id) => {
+        if (!taskRunner) throw new Error('下载引擎尚未就绪');
+        await taskRunner.resume(id);
+        broadcastTasks();
+      },
+      retryTask: async (id) => {
+        if (!taskRunner) throw new Error('下载引擎尚未就绪');
+        await taskRunner.retryNow(id);
+        broadcastTasks();
+      },
+      removeTask: async (id, deleteFiles) => {
+        if (!taskRunner) throw new Error('下载引擎尚未就绪');
+        await taskRunner.remove(id, deleteFiles);
+        broadcastTasks();
+      },
+      version: () => app.getVersion(),
+    });
+  }
+  return remoteAccessInstance;
+}
+async function syncRemoteAccess(settings: AppSettings): Promise<void> {
+  const server = remoteAccessInstance;
+  if (!settings.remoteAccessEnabled) {
+    if (server?.running) await server.stop();
+    return;
+  }
+  const instance = remoteAccess();
+  const wantedPort = Number(settings.remoteAccessPort) || 37281;
+  if (instance.running && instance.port === wantedPort) return;
+  if (instance.running) await instance.stop();
+  try {
+    const port = await instance.start();
+    log('remote access listening', `0.0.0.0:${port}`);
+  } catch (error) {
+    logError('remote access start failed', error instanceof Error ? error.message : String(error));
+  }
+}
+function syncPluginSecurity(settings: AppSettings): void {
+  const key = `${Boolean(settings.pluginsRequireSignature)}|${String(settings.pluginsTrustedKeys || '')}`;
+  const manager = getPluginManager();
+  manager.configureSecurity({
+    requireSignature: Boolean(settings.pluginsRequireSignature),
+    trustedKeys: String(settings.pluginsTrustedKeys || ''),
+  });
+  if (pluginSecurityKey && pluginSecurityKey !== key) manager.reload();
+  pluginSecurityKey = key;
+}
 function pluginsDir(): string {
   return path.join(userDataDir(), 'plugins');
 }
 function getPluginManager(): PluginManager {
   if (!pluginManagerInstance) {
-    pluginManagerInstance = new PluginManager(pluginsDir());
+    const settings = loadSettings();
+    pluginSecurityKey = `${Boolean(settings.pluginsRequireSignature)}|${String(settings.pluginsTrustedKeys || '')}`;
+    pluginManagerInstance = new PluginManager(pluginsDir(), {
+      requireSignature: Boolean(settings.pluginsRequireSignature),
+      trustedKeys: String(settings.pluginsTrustedKeys || ''),
+    });
     pluginManagerInstance.reload();
   }
   return pluginManagerInstance;
+}
+function runWorkflowsForTask(task: DownloadTask, kind: 'task_completed' | 'task_failed'): void {
+  if (!loadSettings().workflowsEnabled) return;
+  void workflowEngine()
+    .handleTaskEvent(task, kind)
+    .then((runs: WorkflowRun[]) => {
+      if (runs.length) log('workflow runs', kind, runs.map((run) => `${run.workflowId}:${run.status}`).join(','));
+    })
+    .catch((error: unknown) => logError('workflow task event failed', error instanceof Error ? error.message : String(error)));
 }
 
 /** Queue a webhook delivery durably; the outbox retries failures with exponential backoff. */
@@ -1332,10 +1454,8 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
     postExtractArchive: Boolean(base.postExtractArchive),
     postExtractDir: String(base.postExtractDir || '').trim(),
     postTranscodeEnabled: Boolean(base.postTranscodeEnabled),
-    postTranscodeTarget:
-      base.postTranscodeTarget === 'mp3' || base.postTranscodeTarget === 'm4a'
-        ? base.postTranscodeTarget
-        : 'mp4',
+    postTranscodeTarget: isTranscodeTarget(base.postTranscodeTarget) ? base.postTranscodeTarget : 'mp4',
+    postTranscodeHardware: base.postTranscodeHardware === 'off' ? 'off' : 'auto',
     cleanupEnabled: Boolean(base.cleanupEnabled),
     cleanupRetentionDays: Math.max(1, Math.min(3650, Math.floor(Number(base.cleanupRetentionDays ?? 30) || 30))),
     cleanupDeleteFiles: Boolean(base.cleanupDeleteFiles),
@@ -1396,6 +1516,16 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
     webhookSecret: String(base.webhookSecret || ''),
     webhookEvents: String(base.webhookEvents || 'completed,failed').trim(),
     pluginsEnabled: base.pluginsEnabled !== false,
+    pluginsRequireSignature: Boolean(base.pluginsRequireSignature),
+    pluginsTrustedKeys: String(base.pluginsTrustedKeys || '').trim(),
+    workflowsEnabled: base.workflowsEnabled !== false,
+    workflowCommandWhitelist: String(base.workflowCommandWhitelist || '').trim(),
+    remoteAccessEnabled: Boolean(base.remoteAccessEnabled),
+    remoteAccessPort: Math.min(
+      65535,
+      Math.max(1024, Math.floor(Number(base.remoteAccessPort ?? 37281) || 37281)),
+    ),
+    remoteAccessAllowPublic: Boolean(base.remoteAccessAllowPublic),
     systemTakeoverEnabled: Boolean(base.systemTakeoverEnabled),
     clipboardTakeoverEnabled: Boolean(base.clipboardTakeoverEnabled),
     downloadMode:
@@ -1476,8 +1606,11 @@ async function applySettingsToRunner(runner: TaskRunner, next: AppSettings): Pro
     postExtractDir: normalized.postExtractDir,
     postTranscodeEnabled: normalized.postTranscodeEnabled,
     postTranscodeTarget: normalized.postTranscodeTarget,
+    postTranscodeHardware: normalized.postTranscodeHardware,
     appRoot: app.getAppPath(),
   });
+  syncPluginSecurity(normalized);
+  await syncRemoteAccess(normalized);
   scheduleTimer && clearTimeout(scheduleTimer);
   scheduleTimer = null;
   refreshScheduleTimer();
@@ -1643,6 +1776,115 @@ function registerIpc(runner: TaskRunner): void {
     const dir = pluginsDir();
     fs.mkdirSync(dir, { recursive: true });
     await shell.openPath(dir);
+  });
+  ipcMain.handle('plugins:audit', async (_event, limit?: number) =>
+    getPluginManager().getAuditLog(typeof limit === 'number' && Number.isFinite(limit) ? limit : 100),
+  );
+  ipcMain.handle('diagnostics:run', async (): Promise<DiagnosticsReport> => {
+    const settings = loadSettings();
+    return runEnvironmentDiagnostics({
+      appRoot: app.getAppPath(),
+      version: app.getVersion(),
+      settings,
+      listTools: () => listTools(toolResolveOptions(settings)),
+      apiPort: apiPortBound,
+      apiRunning: Boolean(apiServer && apiPortBound > 0),
+    });
+  });
+  ipcMain.handle('tasks:repair', async (_event, taskId: string, action: string) => {
+    if (typeof taskId !== 'string' || !taskId) throw new Error('[IPC] taskId required');
+    if (action !== 'retry' && action !== 'retry_no_proxy' && action !== 'switch_mirror') {
+      throw new Error('[IPC] invalid repair action');
+    }
+    const task = await runner.repairTask(taskId, action);
+    broadcastTasks();
+    return runner.get(taskId) || task;
+  });
+  ipcMain.handle('tasks:cancelPostProcess', async (_event, taskId: string) => {
+    if (typeof taskId !== 'string' || !taskId) throw new Error('[IPC] taskId required');
+    const ok = runner.cancelPostProcess(taskId);
+    if (ok) broadcastTasks();
+    return ok;
+  });
+  ipcMain.handle('tasks:retryPostProcess', async (_event, taskId: string) => {
+    if (typeof taskId !== 'string' || !taskId) throw new Error('[IPC] taskId required');
+    const task = await runner.retryPostProcess(taskId);
+    broadcastTasks();
+    return runner.get(taskId) || task;
+  });
+  ipcMain.handle('workflows:list', async () => workflowStore().list());
+  ipcMain.handle('workflows:save', async (_event, workflow: unknown) => {
+    if (!workflow || typeof workflow !== 'object') throw new Error('[IPC] workflow object required');
+    const saved = workflowStore().upsert(workflow);
+    if (loadSettings().workflowsEnabled) workflowEngine().start();
+    return { workflow: saved, workflows: workflowStore().list() };
+  });
+  ipcMain.handle('workflows:remove', async (_event, id: string) => {
+    if (typeof id !== 'string' || !id) throw new Error('[IPC] workflow id required');
+    return workflowStore().remove(id);
+  });
+  ipcMain.handle('workflows:setEnabled', async (_event, id: string, enabled: boolean) => {
+    if (typeof id !== 'string' || !id) throw new Error('[IPC] workflow id required');
+    workflowStore().setEnabled(id, Boolean(enabled));
+    if (loadSettings().workflowsEnabled) workflowEngine().start();
+    return workflowStore().list();
+  });
+  ipcMain.handle('workflows:import', async () => {
+    const result = await dialog.showOpenDialog({
+      title: tr('导入工作流'),
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const raw = await fsp.readFile(result.filePaths[0], 'utf8');
+    const workflows = workflowStore().importJson(raw, { replace: false });
+    if (loadSettings().workflowsEnabled) workflowEngine().start();
+    return { imported: workflows.length, workflows: workflowStore().list() };
+  });
+  ipcMain.handle('workflows:export', async (_event, ids?: string[]) => {
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
+    const result = await dialog.showSaveDialog({
+      title: tr('导出工作流'),
+      defaultPath: path.join(app.getPath('documents'), `LocalDM-workflows-${stamp}.json`),
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || !result.filePath) return null;
+    const selected = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : undefined;
+    await fsp.writeFile(result.filePath, workflowStore().exportJson(selected && selected.length ? selected : undefined), 'utf8');
+    return result.filePath;
+  });
+  ipcMain.handle('workflows:testRun', async (_event, id: string) => {
+    if (typeof id !== 'string' || !id) throw new Error('[IPC] workflow id required');
+    return workflowEngine().testRun(id);
+  });
+  ipcMain.handle('workflows:runs', async (_event, workflowId?: string) =>
+    workflowStore().listRuns(typeof workflowId === 'string' && workflowId ? workflowId : undefined, 100),
+  );
+  ipcMain.handle('remote:status', async (): Promise<RemoteAccessStatus> => remoteAccess().status());
+  ipcMain.handle('remote:setEnabled', async (_event, enabled: boolean): Promise<RemoteAccessStatus> => {
+    const next = normalizeSettings({ ...loadSettings(), remoteAccessEnabled: Boolean(enabled) });
+    await applySettingsToRunner(runner, next);
+    return remoteAccess().status();
+  });
+  ipcMain.handle('remote:createPairing', async (_event, options?: { scope?: RemoteScope; ttlMinutes?: number; sessionMinutes?: number }): Promise<RemotePairingPayload> => {
+    if (!remoteAccess().running) {
+      if (!loadSettings().remoteAccessEnabled) throw new Error('请先打开局域网远程访问开关');
+      await syncRemoteAccess(loadSettings());
+    }
+    return remoteAccess().createPairing({
+      scope: options?.scope,
+      ttlMinutes: options?.ttlMinutes,
+      sessionMinutes: options?.sessionMinutes,
+    });
+  });
+  ipcMain.handle('remote:revokeSession', async (_event, id: string): Promise<RemoteAccessStatus> => {
+    if (typeof id !== 'string' || !id) throw new Error('[IPC] session id required');
+    remoteAccess().revokeSession(id);
+    return remoteAccess().status();
+  });
+  ipcMain.handle('remote:revokeAll', async (): Promise<RemoteAccessStatus> => {
+    remoteAccess().revokeAllSessions();
+    return remoteAccess().status();
   });
   ipcMain.handle('rules:preview', async (_event, url: string, source?: string) => {
     if (typeof url !== 'string' || !url.trim()) return {};
@@ -1973,6 +2215,59 @@ function registerIpc(runner: TaskRunner): void {
     await fsp.writeFile(path.join(tmpDir, 'settings-redacted.json'), JSON.stringify(redacted, null, 2), 'utf8');
     const tools = await listTools(toolResolveOptions(loadSettings())).catch(() => []);
     await fsp.writeFile(path.join(tmpDir, 'tools.json'), JSON.stringify(tools, null, 2), 'utf8');
+    const diagSettings = loadSettings();
+    const envReport = await runEnvironmentDiagnostics({
+      appRoot: app.getAppPath(),
+      version: app.getVersion(),
+      settings: diagSettings,
+      listTools: () => listTools(toolResolveOptions(diagSettings)),
+      apiPort: apiPortBound,
+      apiRunning: Boolean(apiServer && apiPortBound > 0),
+    }).catch(() => null);
+    if (envReport) {
+      await fsp.writeFile(
+        path.join(tmpDir, 'diagnostics-report.json'),
+        JSON.stringify(envReport, null, 2),
+        'utf8',
+      );
+    }
+    await fsp
+      .writeFile(path.join(tmpDir, 'workflows.json'), JSON.stringify(workflowStore().list(), null, 2), 'utf8')
+      .catch(() => undefined);
+    await fsp
+      .writeFile(
+        path.join(tmpDir, 'workflow-runs.json'),
+        JSON.stringify(workflowStore().listRuns(undefined, 75), null, 2),
+        'utf8',
+      )
+      .catch(() => undefined);
+    await fsp
+      .writeFile(path.join(tmpDir, 'remote-status.json'), JSON.stringify(remoteAccess().status(), null, 2), 'utf8')
+      .catch(() => undefined);
+    await fsp
+      .writeFile(
+        path.join(tmpDir, 'plugin-audit.json'),
+        JSON.stringify(getPluginManager().getAuditLog(100), null, 2),
+        'utf8',
+      )
+      .catch(() => undefined);
+    const tasksForDiagnostics = runner.list();
+    const failedDiagnostics = tasksForDiagnostics
+      .filter((task) => task.status === 'failed')
+      .slice(0, 50)
+      .map((task) => ({
+        id: task.id,
+        filename: task.filename,
+        error: task.error,
+        diagnosis: diagnoseTaskFailure(task, { proxyConfigured: Boolean(diagSettings.httpProxy) }),
+      }));
+    await fsp
+      .writeFile(
+        path.join(tmpDir, 'failed-tasks-diagnostics.json'),
+        JSON.stringify(failedDiagnostics, null, 2),
+        'utf8',
+      )
+      .catch(() => undefined);
     const tasks = runner.list();
     await fsp.writeFile(
       path.join(tmpDir, 'info.json'),
@@ -2386,6 +2681,7 @@ if (!gotLock) {
       postExtractDir: settings.postExtractDir,
       postTranscodeEnabled: settings.postTranscodeEnabled,
       postTranscodeTarget: settings.postTranscodeTarget,
+      postTranscodeHardware: settings.postTranscodeHardware,
       onRuleMatched: recordRuleHit,
       onTaskStatusSettled: handleTaskSettled,
       onTaskCreated: handleTaskCreated,
@@ -2406,6 +2702,12 @@ if (!gotLock) {
     startWebhookOutboxTimer();
     refreshTrackerTimer();
     refreshCleanupTimer();
+    if (settings.workflowsEnabled) workflowEngine().start();
+    if (settings.remoteAccessEnabled) {
+      void syncRemoteAccess(settings).catch((error: unknown) =>
+        logError('remote access start failed', error instanceof Error ? error.message : String(error)),
+      );
+    }
     if (settings.btTrackerSubscribeUrl) {
       void refreshTrackerSubscription(false).catch((error: unknown) =>
         logError('tracker subscription refresh failed', error instanceof Error ? error.message : String(error)),
@@ -2471,6 +2773,21 @@ if (!gotLock) {
             const result = taskRunner!.batchUpdate(ids, patch as BatchUpdatePatch);
             broadcastTasks();
             return result;
+          },
+          repair: async (id, action) => {
+            const task = await taskRunner!.repairTask(id, action);
+            broadcastTasks();
+            return task;
+          },
+          retryPostProcess: async (id) => {
+            const task = await taskRunner!.retryPostProcess(id);
+            broadcastTasks();
+            return task;
+          },
+          cancelPostProcess: (id) => {
+            const ok = taskRunner!.cancelPostProcess(id);
+            if (ok) broadcastTasks();
+            return ok;
           },
         },
         stats: () => {
@@ -2547,6 +2864,38 @@ if (!gotLock) {
           remove: (id) => getWebhookOutbox().remove(id),
         },
         cleanup: () => runExpiredCleanup(true),
+        diagnostics: () => {
+          const settingsNow = loadSettings();
+          return runEnvironmentDiagnostics({
+            appRoot: app.getAppPath(),
+            version: app.getVersion(),
+            settings: settingsNow,
+            listTools: () => listTools(toolResolveOptions(settingsNow)),
+            apiPort: apiPortBound,
+            apiRunning: Boolean(apiServer && apiPortBound > 0),
+          });
+        },
+        workflows: {
+          list: () => workflowStore().list(),
+          save: (workflow) => {
+            const saved = workflowStore().upsert(workflow);
+            if (loadSettings().workflowsEnabled) workflowEngine().start();
+            return saved;
+          },
+          remove: (id) => workflowStore().remove(id),
+          setEnabled: (id, enabled) => {
+            const saved = workflowStore().setEnabled(id, Boolean(enabled));
+            if (loadSettings().workflowsEnabled) workflowEngine().start();
+            return saved;
+          },
+          testRun: (id) => workflowEngine().testRun(id),
+          listRuns: (workflowId) => workflowStore().listRuns(workflowId, 100),
+          importJson: (text) => {
+            const imported = workflowStore().importJson(text, { replace: false });
+            if (loadSettings().workflowsEnabled) workflowEngine().start();
+            return imported;
+          },
+        },
         testWebhook: async () => {
           const settingsNow = loadSettings();
           const url = String(settingsNow.webhookUrl || '').trim();
@@ -2653,6 +3002,21 @@ if (!gotLock) {
       /* ignore */
     }
     void apiServer?.stop();
+    try {
+      workflowEngineInstance?.stop();
+    } catch {
+      /* ignore */
+    }
+    try {
+      void remoteAccessInstance?.stop();
+    } catch {
+      /* ignore */
+    }
+    try {
+      closeTaskDatabase();
+    } catch {
+      /* ignore */
+    }
     void import('./engine/torrentEngine')
       .then((m) => m.getAria2Daemon().shutdown())
       .catch(() => undefined);

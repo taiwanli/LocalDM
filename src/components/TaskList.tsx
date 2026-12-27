@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type CSSProperties, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from 'react';
 import type { Category, DownloadTask, TaskPriority } from '@shared/types';
+import { computeVirtualWindow } from '@shared/virtualList';
 import { CATEGORY_LABELS, STATUS_LABELS, TASK_PRIORITY_LABELS } from '@shared/types';
 import type { BatchUpdatePatch } from '@shared/ipc';
 import {
@@ -88,7 +89,44 @@ export function TaskList({
   const [batchMsg, setBatchMsg] = useState<string | null>(null);
   const dragIdRef = useRef<string | null>(null);
   const headerCheckbox = useRef<HTMLInputElement>(null);
+  const listBodyRef = useRef<HTMLDivElement>(null);
   const closeMenu = () => setMenu(null);
+  const [virtualScrollTop, setVirtualScrollTop] = useState(0);
+  const [virtualViewport, setVirtualViewport] = useState(640);
+  const [virtualRowHeight, setVirtualRowHeight] = useState(52);
+  const VIRTUAL_THRESHOLD = 80;
+  const virtualized = tasks.length > VIRTUAL_THRESHOLD;
+
+  useEffect(() => {
+    const el = listBodyRef.current;
+    if (!el) return;
+    const measure = (): void => {
+      setVirtualViewport(el.clientHeight || 640);
+      const firstRow = el.querySelector<HTMLElement>('.task-row');
+      if (firstRow && firstRow.offsetHeight > 0) setVirtualRowHeight(firstRow.offsetHeight);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [tasks.length, virtualized]);
+
+  useEffect(() => {
+    const el = listBodyRef.current;
+    if (!el) return;
+    el.scrollTop = 0;
+    setVirtualScrollTop(0);
+  }, [page, query, sortKey, sortDirection]);
+
+  const virtualWindow = useMemo(
+    () =>
+      virtualized
+        ? computeVirtualWindow(tasks.length, virtualScrollTop, virtualViewport, virtualRowHeight, 6)
+        : { start: 0, end: tasks.length, top: 0, bottom: 0, totalHeight: 0 },
+    [virtualized, tasks.length, virtualScrollTop, virtualViewport, virtualRowHeight],
+  );
+  const renderTasks = virtualized ? tasks.slice(virtualWindow.start, virtualWindow.end) : tasks;
 
   const selectedCount = tasks.filter((task) => selectedIds.includes(task.id)).length;
   const allSelected = tasks.length > 0 && selectedCount === tasks.length;
@@ -225,7 +263,17 @@ export function TaskList({
           <span>{tr('状态')}</span>
         </div>
 
-        <div className="list-body">
+        <div
+          className={`list-body${virtualized ? ' is-virtual' : ''}`}
+          ref={listBodyRef}
+          onScroll={(event) => {
+            if (!virtualized) return;
+            setVirtualScrollTop(event.currentTarget.scrollTop);
+          }}
+        >
+          {virtualized && virtualWindow.top > 0 && (
+            <div className="v-spacer" aria-hidden="true" style={{ height: virtualWindow.top }} />
+          )}
           {tasks.length === 0 && (
             <div className="empty">
               <span className="empty-icon" aria-hidden="true">
@@ -243,7 +291,7 @@ export function TaskList({
           )}
 
           <AnimatePresence initial={false}>
-            {tasks.map((t) => {
+            {renderTasks.map((t) => {
               const pct = percent(t.doneBytes, t.totalBytes, t.status);
               const selected = selectedIds.includes(t.id);
               const priority = t.priority ?? 1;
@@ -357,6 +405,9 @@ export function TaskList({
               );
             })}
           </AnimatePresence>
+          {virtualized && virtualWindow.bottom > 0 && (
+            <div className="v-spacer" aria-hidden="true" style={{ height: virtualWindow.bottom }} />
+          )}
         </div>
 
         {menu && (() => {

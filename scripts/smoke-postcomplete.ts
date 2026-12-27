@@ -12,6 +12,7 @@ import {
   sha256File,
 } from '../electron/engine/postComplete';
 import { buildAfterAllCommand, isValidAfterAllAction } from '../electron/systemActions';
+import { loadTasksState } from '../electron/engine/taskPersistence';
 import { startRangeServer, ensurePayload } from './local-test-server';
 
 function assert(condition: boolean, message: string): void {
@@ -172,12 +173,10 @@ async function main(): Promise<void> {
     const hook1 = hookLog.find((entry) => entry.id === t1.id);
     assert(hook1?.savePath === done1.savePath, 'hook sees archived path');
     assert(hook1?.sha256 === expectedSha && hook1?.checksumStatus === 'passed', 'hook sees checksum result');
-    const persisted = JSON.parse(
-      await fsp.readFile(path.join(workDir, 'ud', 'tasks-state.json'), 'utf8'),
-    ) as Array<{ id: string; sha256?: string; savePath: string }>;
+    const persisted = loadTasksState(path.join(workDir, 'ud'));
     assert(
       persisted.some((task) => task.id === t1.id && task.sha256 === expectedSha && task.savePath === done1.savePath),
-      'checksum + archive persisted to tasks-state.json',
+      'checksum + archive persisted to task store (SQLite)',
     );
 
     // Mismatched expected hash is flagged without deleting the file.

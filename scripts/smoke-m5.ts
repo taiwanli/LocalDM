@@ -6,6 +6,7 @@ import {
   loadTasksState,
   normalizeTasksForRestore,
   saveTasksState,
+  taskDbPath,
   tasksStatePath,
 } from '../electron/engine/taskPersistence';
 import type { DownloadTask } from '../shared/types';
@@ -111,7 +112,7 @@ async function main(): Promise<void> {
   const runner1 = makeRunner(userDataDir, downloadDir);
   const task1 = await runner1.addUrl(urlBase);
   await waitFor(() => runner1.get(task1.id)?.status === 'completed', 20000, 'task completed');
-  await waitFor(() => fs.existsSync(tasksStatePath(userDataDir)), 3000, 'tasks-state written');
+  await waitFor(() => fs.existsSync(taskDbPath(userDataDir)) || fs.existsSync(tasksStatePath(userDataDir)), 3000, 'tasks-state written');
   const saved = loadTasksState(userDataDir);
   assert(saved.some((t) => t.id === task1.id && t.status === 'completed'), 'completed task persisted');
 

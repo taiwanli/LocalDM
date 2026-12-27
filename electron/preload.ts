@@ -15,9 +15,11 @@ import type {
   MenuAction,
   PlaylistProbeResult,
   PluginInfo,
+  PluginAuditEntry,
   ProxyTestResult,
   SubscriptionFeed,
   TaskImportResult,
+  TaskRepairAction,
   TrafficSnapshot,
   UpdateDownloadResult,
   UpdateInfo,
@@ -25,6 +27,9 @@ import type {
   WebhookDeliveryInfo,
 } from '../shared/ipc';
 import type { DownloadRule, RuleHit, RuleResolution, RuleSource } from '../shared/rules';
+import type { DiagnosticsReport } from '../shared/diagnostics';
+import type { Workflow, WorkflowRun } from '../shared/workflows';
+import type { RemoteAccessStatus, RemotePairingPayload, RemoteScope } from '../shared/remote';
 
 const api: LocalDmBridge = {
   getBootstrap: () => ipcRenderer.invoke('app:getBootstrap') as Promise<BootstrapPayload>,
@@ -159,6 +164,36 @@ const api: LocalDmBridge = {
   setPluginEnabled: (id: string, enabled: boolean) =>
     ipcRenderer.invoke('plugins:setEnabled', id, enabled) as Promise<PluginInfo[]>,
   openPluginsDir: () => ipcRenderer.invoke('plugins:openDir') as Promise<void>,
+  listPluginAudit: (limit?: number) =>
+    ipcRenderer.invoke('plugins:audit', limit) as Promise<PluginAuditEntry[]>,
+  runDiagnostics: () => ipcRenderer.invoke('diagnostics:run') as Promise<DiagnosticsReport>,
+  repairTask: (taskId: string, action: TaskRepairAction) =>
+    ipcRenderer.invoke('tasks:repair', taskId, action) as Promise<DownloadTask>,
+  cancelPostProcess: (taskId: string) =>
+    ipcRenderer.invoke('tasks:cancelPostProcess', taskId) as Promise<boolean>,
+  retryPostProcess: (taskId: string) =>
+    ipcRenderer.invoke('tasks:retryPostProcess', taskId) as Promise<DownloadTask>,
+  listWorkflows: () => ipcRenderer.invoke('workflows:list') as Promise<Workflow[]>,
+  saveWorkflow: (workflow: Partial<Workflow> & Record<string, unknown>) =>
+    ipcRenderer.invoke('workflows:save', workflow) as Promise<{ workflow: Workflow; workflows: Workflow[] }>,
+  removeWorkflow: (id: string) => ipcRenderer.invoke('workflows:remove', id) as Promise<boolean>,
+  setWorkflowEnabled: (id: string, enabled: boolean) =>
+    ipcRenderer.invoke('workflows:setEnabled', id, enabled) as Promise<Workflow[]>,
+  importWorkflows: () =>
+    ipcRenderer.invoke('workflows:import') as Promise<{ imported: number; workflows: Workflow[] } | null>,
+  exportWorkflows: (ids?: string[]) =>
+    ipcRenderer.invoke('workflows:export', ids) as Promise<string | null>,
+  testWorkflow: (id: string) => ipcRenderer.invoke('workflows:testRun', id) as Promise<WorkflowRun>,
+  listWorkflowRuns: (workflowId?: string) =>
+    ipcRenderer.invoke('workflows:runs', workflowId) as Promise<WorkflowRun[]>,
+  getRemoteStatus: () => ipcRenderer.invoke('remote:status') as Promise<RemoteAccessStatus>,
+  setRemoteAccessEnabled: (enabled: boolean) =>
+    ipcRenderer.invoke('remote:setEnabled', enabled) as Promise<RemoteAccessStatus>,
+  createRemotePairing: (options?: { scope?: RemoteScope; ttlMinutes?: number; sessionMinutes?: number }) =>
+    ipcRenderer.invoke('remote:createPairing', options) as Promise<RemotePairingPayload>,
+  revokeRemoteSession: (id: string) =>
+    ipcRenderer.invoke('remote:revokeSession', id) as Promise<RemoteAccessStatus>,
+  revokeAllRemoteSessions: () => ipcRenderer.invoke('remote:revokeAll') as Promise<RemoteAccessStatus>,
   listWebhookDeliveries: () =>
     ipcRenderer.invoke('webhooks:list') as Promise<WebhookDeliveryInfo[]>,
   replayWebhookDelivery: (id: string) =>

@@ -9,6 +9,7 @@ import type {
   DownloadTask,
   MediaAudioFormat,
   MediaQuality,
+  PostProcessStep,
   TaskPriority,
   TaskStatus,
 } from '../../shared/types';
@@ -52,7 +53,9 @@ import {
   sha256Directory,
   sha256File,
 } from './postComplete';
-import { runPostProcessing, type TranscodeTarget } from './postProcess';
+import { canTranscode, detectHardwareEncoders, runPostProcessing, type TranscodeTarget } from './postProcess';
+import { isTranscodeTarget, type DetectedEncoders } from '../../shared/mediaPresets';
+import type { TranscodeHardwareMode } from '../../shared/types';
 import type { RuleHit } from '../ruleStore';
 import { isRetryableError, retryDelayForAttempt } from '../../shared/retryPolicy';
 import { deleteTaskLog, logError, logTask } from '../logger';
@@ -110,6 +113,7 @@ export interface TaskRunnerDeps {
   postExtractDir?: string;
   postTranscodeEnabled?: boolean;
   postTranscodeTarget?: TranscodeTarget;
+  postTranscodeHardware?: TranscodeHardwareMode;
   onRuleMatched?: (hit: Omit<RuleHit, 'id' | 'at'>) => void;
   onTaskStatusSettled?: (task: DownloadTask, previousStatus: TaskStatus | undefined) => void;
   /** Fired once a newly captured/created task has been persisted. */
@@ -179,6 +183,11 @@ export class TaskRunner extends EventEmitter {
   private readonly hashIndex: HashIndex;
   private persistTimer: NodeJS.Timeout | null = null;
   private nextQueueOrder = 1;
+  /** Serializes post-processing jobs so only one ffmpeg/extract runs at a time. */
+  private postProcessChain: Promise<void> = Promise.resolve();
+  /** Running post-processing job per task (for cancel). */
+  private readonly postProcessJobs = new Map<string, { controller: AbortController; jobId: string }>();
+  private encoderCache: { ffmpegPath: string; detected: DetectedEncoders } | null = null;
 
   constructor(private deps: TaskRunnerDeps) {
     super();
@@ -810,43 +819,9 @@ export class TaskRunner extends EventEmitter {
       if (extractOn || transcodeOn) {
         const latestBefore = this.tasks.get(taskId);
         if (latestBefore && latestBefore.status === 'completed') {
-          const target = this.deps.postTranscodeTarget;
-          const transcodeTarget: TranscodeTarget =
-            target === 'mp3' || target === 'm4a' ? target : 'mp4';
-          try {
-            const result = await runPostProcessing(latestBefore.savePath, {
-              extractArchive: extractOn,
-              extractDir: String(this.deps.postExtractDir || '').trim(),
-              transcodeEnabled: transcodeOn,
-              transcodeTarget,
-              ffmpegPath: defaultFfmpegPath(this.deps.appRoot || process.cwd(), this.deps.ffmpegPath),
-            });
-            if (result.steps.length) {
-              const mergedDerived = [...(latestBefore.derivedFiles || [])];
-              for (const file of result.derivedFiles) {
-                if (!mergedDerived.includes(file)) mergedDerived.push(file);
-              }
-              task = this.patch(taskId, {
-                postProcessSteps: [...(latestBefore.postProcessSteps || []), ...result.steps],
-                ...(mergedDerived.length ? { derivedFiles: mergedDerived } : {}),
-              }) || latestBefore;
-              for (const step of result.steps) {
-                logTask(taskId, 'post-process', step.kind, step.status, step.detail.slice(0, 160));
-              }
-            }
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            logError('post-process failed', taskId, message);
-            const failedStep = {
-              kind: transcodeOn && !extractOn ? ('transcode' as const) : ('extract' as const),
-              status: 'error' as const,
-              detail: message,
-              at: new Date().toISOString(),
-            };
-            task = this.patch(taskId, {
-              postProcessSteps: [...(latestBefore.postProcessSteps || []), failedStep],
-            }) || latestBefore;
-          }
+          // Queued + awaited so completion hooks (workflows/webhooks) run after post-processing.
+          await this.enqueuePostProcessing(taskId, latestBefore.savePath, extractOn, transcodeOn);
+          task = this.tasks.get(taskId) || latestBefore;
         }
       }
       // Duplicate-content index (final path after optional archive move / post-processing).
@@ -926,7 +901,7 @@ export class TaskRunner extends EventEmitter {
           maxHeight,
           maxConnections: this.deps.maxConnectionsPerServer || this.deps.maxConnections,
           ffmpegPath: fs.existsSync(ffmpeg) ? ffmpeg : '',
-          proxy: proxyForUrl(task.url, this.deps.httpProxy || '', this.deps.proxyBypassDomains),
+          proxy: task.bypassProxy ? '' : proxyForUrl(task.url, this.deps.httpProxy || '', this.deps.proxyBypassDomains),
         },
         {
           onProgress: (p) => {
@@ -986,7 +961,7 @@ export class TaskRunner extends EventEmitter {
           quality,
           limitRateBps,
           headers: task.headers,
-          proxy: proxyForUrl(task.url, this.deps.httpProxy || '', this.deps.proxyBypassDomains),
+          proxy: task.bypassProxy ? '' : proxyForUrl(task.url, this.deps.httpProxy || '', this.deps.proxyBypassDomains),
           cookieBrowser: this.deps.cookieBrowser,
           cookieFile: this.deps.cookieFile,
           outputTemplate: path.join(saveDir, '%(title).200B [%(id)s].%(ext)s'),
@@ -1106,7 +1081,7 @@ export class TaskRunner extends EventEmitter {
           source,
           limitRateBps: limitBps,
           maxConnections: this.deps.maxConnectionsPerServer || this.deps.maxConnections,
-          proxy: this.deps.httpProxy,
+          proxy: task.bypassProxy ? '' : this.deps.httpProxy,
           userDataDir: this.deps.userDataDir,
           extraTrackers: String(this.deps.btTrackers || '')
             .split(/[\r\n,;]+/)
@@ -1210,7 +1185,7 @@ export class TaskRunner extends EventEmitter {
           sources,
           filename: task.filename,
           limitRateBps: limitBps,
-          proxy: this.deps.httpProxy,
+          proxy: task.bypassProxy ? '' : this.deps.httpProxy,
           headers: protocolHeaders,
         },
         {
@@ -1751,6 +1726,195 @@ export class TaskRunner extends EventEmitter {
       else active.push(task);
     }
     return { active, completed };
+  }
+
+  private async enqueuePostProcessing(
+    taskId: string,
+    filePath: string,
+    extractOn: boolean,
+    transcodeOn: boolean,
+  ): Promise<void> {
+    const job = this.postProcessChain.then(() =>
+      this.applyPostProcessing(taskId, filePath, extractOn, transcodeOn),
+    );
+    this.postProcessChain = job.catch(() => undefined);
+    return job;
+  }
+
+  private async applyPostProcessing(
+    taskId: string,
+    filePath: string,
+    extractOn: boolean,
+    transcodeOn: boolean,
+  ): Promise<void> {
+    const latest = this.tasks.get(taskId);
+    if (!latest || latest.status !== 'completed') return;
+    const rawTarget = this.deps.postTranscodeTarget;
+    const target: TranscodeTarget = isTranscodeTarget(rawTarget) ? rawTarget : 'mp4';
+    const ffmpegPath = defaultFfmpegPath(this.deps.appRoot || process.cwd(), this.deps.ffmpegPath);
+    const jobId = `pp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const controller = new AbortController();
+    const willTranscode = transcodeOn && canTranscode(filePath, target);
+    if (willTranscode) {
+      const runningStep: PostProcessStep = {
+        kind: 'transcode',
+        status: 'running',
+        detail: '准备转码…',
+        jobId,
+        percent: 0,
+        at: new Date().toISOString(),
+      };
+      this.patch(taskId, {
+        postProcessSteps: [...(latest.postProcessSteps || []), runningStep],
+      });
+      this.postProcessJobs.set(taskId, { controller, jobId });
+    }
+    let availableEncoders: DetectedEncoders | null = null;
+    if (willTranscode) {
+      const hardware = this.deps.postTranscodeHardware ?? 'auto';
+      if (hardware !== 'off' && fs.existsSync(ffmpegPath)) {
+        if (this.encoderCache?.ffmpegPath === ffmpegPath) {
+          availableEncoders = this.encoderCache.detected;
+        } else {
+          availableEncoders = await detectHardwareEncoders(ffmpegPath);
+          this.encoderCache = { ffmpegPath, detected: availableEncoders };
+        }
+      }
+    }
+    try {
+      const result = await runPostProcessing(filePath, {
+        extractArchive: extractOn,
+        extractDir: String(this.deps.postExtractDir || '').trim(),
+        transcodeEnabled: transcodeOn,
+        transcodeTarget: target,
+        ffmpegPath,
+        transcodeHardware: this.deps.postTranscodeHardware ?? 'auto',
+        availableEncoders,
+        signal: controller.signal,
+        onProgress: (percent, detail) => {
+          const current = this.tasks.get(taskId);
+          if (!current) return;
+          let changed = false;
+          const steps = (current.postProcessSteps || []).map((step) => {
+            if (step.jobId !== jobId) return step;
+            changed = true;
+            return { ...step, percent, detail };
+          });
+          if (changed) this.patch(taskId, { postProcessSteps: steps });
+        },
+      });
+      const current = this.tasks.get(taskId) || latest;
+      const baseSteps = (current.postProcessSteps || []).filter((step) => step.jobId !== jobId);
+      const mergedDerived = [...(current.derivedFiles || [])];
+      for (const file of result.derivedFiles) {
+        if (!mergedDerived.includes(file)) mergedDerived.push(file);
+      }
+      if (result.steps.length || willTranscode) {
+        this.patch(taskId, {
+          postProcessSteps: [...baseSteps, ...result.steps],
+          ...(mergedDerived.length ? { derivedFiles: mergedDerived } : {}),
+        });
+      }
+      for (const step of result.steps) {
+        try {
+          logTask(taskId, 'post-process', step.kind, step.status, step.detail.slice(0, 160));
+        } catch {
+          /* ignore */
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      try {
+        logError('post-process failed', taskId, message);
+      } catch {
+        /* ignore */
+      }
+      const current = this.tasks.get(taskId) || latest;
+      const baseSteps = (current.postProcessSteps || []).filter((step) => step.jobId !== jobId);
+      const failedStep: PostProcessStep = {
+        kind: transcodeOn && !extractOn ? 'transcode' : 'extract',
+        status: 'error',
+        detail: message,
+        at: new Date().toISOString(),
+      };
+      this.patch(taskId, { postProcessSteps: [...baseSteps, failedStep] });
+    } finally {
+      const active = this.postProcessJobs.get(taskId);
+      if (active?.jobId === jobId) this.postProcessJobs.delete(taskId);
+    }
+  }
+
+  /** Abort the currently running transcode/extract job for a task (if any). */
+  cancelPostProcess(taskId: string): boolean {
+    const job = this.postProcessJobs.get(taskId);
+    if (!job) return false;
+    try {
+      job.controller.abort();
+    } catch {
+      /* ignore */
+    }
+    return true;
+  }
+
+  /** Re-run configured post-processing on an already completed task. */
+  async retryPostProcess(taskId: string): Promise<DownloadTask> {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`[TaskRunner] unknown task id=${taskId}`);
+    if (task.status !== 'completed') throw new Error('只有已完成的任务可以重试后处理');
+    const extractOn = Boolean(this.deps.postExtractArchive);
+    const transcodeOn = Boolean(this.deps.postTranscodeEnabled);
+    if (!extractOn && !transcodeOn) {
+      throw new Error('未启用任何后处理步骤，请先在设置中开启自动解压或自动转码');
+    }
+    if (this.postProcessJobs.has(taskId)) throw new Error('该任务正在后处理中');
+    const filePath = task.savePath;
+    const job = this.postProcessChain.then(() =>
+      this.applyPostProcessing(taskId, filePath, extractOn, transcodeOn),
+    );
+    this.postProcessChain = job.catch(() => undefined);
+    await job;
+    return this.tasks.get(taskId) || task;
+  }
+
+  /** One-click repair action for a failed task: retry, retry without proxy, or rotate mirror. */
+  async repairTask(
+    taskId: string,
+    action: 'retry' | 'retry_no_proxy' | 'switch_mirror',
+  ): Promise<DownloadTask> {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`[TaskRunner] unknown task id=${taskId}`);
+    if (ACTIVE_STATUSES.has(task.status)) throw new Error('任务正在运行，无需修复重试');
+    if (action === 'retry_no_proxy') {
+      this.patch(taskId, { bypassProxy: true });
+      return this.retryNow(taskId);
+    }
+    if (action === 'switch_mirror') {
+      const currentUrl = task.url;
+      const mirrors = (task.mirrorUrls || []).filter(
+        (item): item is string => typeof item === 'string' && item.length > 0 && item !== currentUrl,
+      );
+      if (!mirrors.length) throw new Error('该任务没有配置可切换的镜像地址');
+      const [nextUrl, ...rest] = mirrors;
+      const rotated = [...rest, currentUrl].slice(0, 8);
+      this.patch(taskId, {
+        url: nextUrl,
+        mirrorUrls: rotated,
+        activeSourceUrl: undefined,
+        sourceSwitchCount: (task.sourceSwitchCount || 0) + 1,
+        sourceHistory: [
+          ...(task.sourceHistory || []),
+          {
+            at: new Date().toISOString(),
+            from: currentUrl,
+            to: nextUrl,
+            reason: '手动切换镜像重试',
+          },
+        ].slice(-20),
+      });
+      return this.retryNow(taskId);
+    }
+    if (task.bypassProxy) this.patch(taskId, { bypassProxy: false });
+    return this.retryNow(taskId);
   }
 
   /** Manual “retry now”: reset the retry budget and put a failed/cancelled/paused task back in queue. */
