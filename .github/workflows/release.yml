@@ -41,6 +41,9 @@ jobs:
         env:
           CI: 'true'
 
+      - name: Build app for E2E
+        run: npm run build
+
       - name: Electron E2E
         run: npm run e2e
         env:
