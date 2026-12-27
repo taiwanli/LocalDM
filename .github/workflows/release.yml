@@ -58,6 +58,9 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Build browser extensions
+        run: npm run build:extension
+
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
@@ -88,7 +91,6 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             release/*.exe
-            release/*.msi
             release/*.zip
             release/*.blockmap
             release/latest*.yml
