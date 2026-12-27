@@ -40,6 +40,24 @@ import {
 import { buildAfterAllCommand, isValidAfterAllAction } from './systemActions';
 import { isAllTasksSettledForPower } from './engine/postComplete';
 import { TaskRunner, clampRunnerSettings } from './engine/taskRunner';
+import { RuleStore, rulesFilePath } from './ruleStore';
+import {
+  TRACKER_CACHE_FILE,
+  fetchTrackerSubscription,
+  mergeTrackerText,
+  type TrackerCache,
+} from './btTrackers';
+import { parseSiteHeaders } from '../shared/siteHeaders';
+import { PluginManager, applyPluginFileActions, type PluginHook } from './plugins';
+import {
+  deliverWebhook,
+  eventEnabled,
+  isValidWebhookUrl,
+  type WebhookEvent,
+} from './webhook';
+import type { PluginInfo } from '../shared/ipc';
+import { resolveRule, type DownloadRule, type RuleSource } from '../shared/rules';
+import { filenameFromUrl } from '../shared/url';
 import { LocalApiServer } from './api/server';
 import {
   classifyClipboardDownloadText,
@@ -172,7 +190,15 @@ function currentSettings(): AppSettings {
 }
 
 function handleTaskSettled(task: DownloadTask, _previousStatus: TaskStatus | undefined): void {
-  if (task.status !== 'completed') return;
+  if (task.status === 'completed') dispatchWebhookEvent('completed', task);
+  else if (task.status === 'failed') dispatchWebhookEvent('failed', task);
+  else if (task.status === 'paused') dispatchWebhookEvent('paused', task);
+  else if (task.status === 'cancelled') dispatchWebhookEvent('cancelled', task);
+  if (task.status !== 'completed') {
+    if (task.status === 'failed') void runPluginHook('onTaskFailed', task);
+    return;
+  }
+  void runPluginHook('onTaskCompleted', task);
   const settings = currentSettings();
   const mismatch = task.checksumStatus === 'mismatch';
   if (settings.notifyOnComplete && task.duplicateCount && task.duplicateCount > 0 && Notification.isSupported()) {
@@ -225,11 +251,142 @@ function settingsPath(): string {
   return path.join(userDataDir(), 'settings.json');
 }
 
+let ruleStoreInstance: RuleStore | null = null;
+function getRuleStore(): RuleStore {
+  if (!ruleStoreInstance) ruleStoreInstance = new RuleStore(rulesFilePath(userDataDir()));
+  return ruleStoreInstance;
+}
+
+function trackerCachePath(): string {
+  return path.join(userDataDir(), TRACKER_CACHE_FILE);
+}
+
+function readTrackerCache(): TrackerCache | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(trackerCachePath(), 'utf8')) as Partial<TrackerCache>;
+    if (typeof raw.url !== 'string' || typeof raw.updatedAt !== 'string' || !Array.isArray(raw.trackers)) {
+      return null;
+    }
+    return {
+      url: raw.url,
+      updatedAt: raw.updatedAt,
+      trackers: raw.trackers.filter((item): item is string => typeof item === 'string'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeTrackerCache(cache: TrackerCache): void {
+  const file = trackerCachePath();
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(cache, null, 2), 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+/** Manual trackers merged with the cached subscription (only when URL still matches). */
+function effectiveBtTrackers(settings: AppSettings): string {
+  const subscribeUrl = String(settings.btTrackerSubscribeUrl || '').trim();
+  const cache = subscribeUrl ? readTrackerCache() : null;
+  const subscribed = cache && cache.url === subscribeUrl ? cache.trackers : [];
+  return mergeTrackerText(settings.btTrackers, subscribed);
+}
+
+let trackerRefreshPromise: Promise<{ url: string; updatedAt: string; count: number; updated: boolean }> | null = null;
+
+/** Refresh the tracker subscription, reusing cache when fresher than 24h unless forced. */
+function refreshTrackerSubscription(
+  force = false,
+): Promise<{ url: string; updatedAt: string; count: number; updated: boolean }> {
+  if (trackerRefreshPromise) return trackerRefreshPromise;
+  trackerRefreshPromise = (async () => {
+    const url = String(loadSettings().btTrackerSubscribeUrl || '').trim();
+    if (!url) throw new Error('未配置 Tracker 订阅地址');
+    const cache = readTrackerCache();
+    const fresh =
+      cache &&
+      cache.url === url &&
+      Number.isFinite(Date.parse(cache.updatedAt)) &&
+      Date.now() - Date.parse(cache.updatedAt) < 24 * 3600 * 1000;
+    if (!force && fresh && cache) {
+      return { url, updatedAt: cache.updatedAt, count: cache.trackers.length, updated: false };
+    }
+    const trackers = await fetchTrackerSubscription(url);
+    const next: TrackerCache = { url, updatedAt: new Date().toISOString(), trackers };
+    writeTrackerCache(next);
+    if (taskRunner) taskRunner.updateDeps({ btTrackers: effectiveBtTrackers(loadSettings()) });
+    return { url, updatedAt: next.updatedAt, count: trackers.length, updated: true };
+  })();
+  trackerRefreshPromise.finally(() => {
+    trackerRefreshPromise = null;
+  }).catch(() => undefined);
+  return trackerRefreshPromise;
+}
+
+let pluginManagerInstance: PluginManager | null = null;
+function pluginsDir(): string {
+  return path.join(userDataDir(), 'plugins');
+}
+function getPluginManager(): PluginManager {
+  if (!pluginManagerInstance) {
+    pluginManagerInstance = new PluginManager(pluginsDir());
+    pluginManagerInstance.reload();
+  }
+  return pluginManagerInstance;
+}
+
+/** Fire-and-forget webhook delivery for a task lifecycle event. */
+function dispatchWebhookEvent(event: WebhookEvent, task: DownloadTask): void {
+  const settings = loadSettings();
+  const url = String(settings.webhookUrl || '').trim();
+  if (!url) return;
+  if (!isValidWebhookUrl(url)) {
+    logError('webhook skipped: invalid url');
+    return;
+  }
+  if (!eventEnabled(settings.webhookEvents, event)) return;
+  void deliverWebhook({ url, secret: settings.webhookSecret || undefined, event, task }).catch((error: unknown) => {
+    logError('webhook delivery failed', event, error instanceof Error ? error.message : String(error));
+  });
+}
+
+/** Run sandboxed plugins for a hook, apply copy/move/notify actions. */
+async function runPluginHook(hook: PluginHook, task: DownloadTask): Promise<void> {
+  if (!loadSettings().pluginsEnabled) return;
+  const manager = getPluginManager();
+  if (!manager.list().some((plugin) => plugin.enabled && plugin.hooks.includes(hook))) return;
+  try {
+    const actions = await manager.runHook(hook, task);
+    if (!actions.length) return;
+    const result = await applyPluginFileActions(task, actions);
+    if (result.movedTo && taskRunner && task.status === 'completed') {
+      taskRunner.relocateCompletedFile(task.id, result.movedTo);
+      broadcastTasks();
+    }
+    for (const notice of result.notices) {
+      if (Notification.isSupported()) {
+        try {
+          new Notification({ title: `${APP_NAME} 插件`, body: notice }).show();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch (error) {
+    logError('plugin hook failed', hook, task.id, error instanceof Error ? error.message : String(error));
+  }
+}
+
+function handleTaskCreated(task: DownloadTask): void {
+  dispatchWebhookEvent('added', task);
+  void runPluginHook('onTaskAdded', task);
+}
+
 function tokenPath(): string {
   return path.join(userDataDir(), 'api-token');
 }
 
-const SECRET_SETTING_KEYS = ['proxyPass', 'hfToken', 'hfCookie'] as const;
+const SECRET_SETTING_KEYS = ['proxyPass', 'hfToken', 'hfCookie', 'webhookSecret'] as const;
 const ENC_PREFIX = 'enc:v1:';
 
 function encryptionAvailable(): boolean {
@@ -463,7 +620,7 @@ function addFromClipboard(): void {
         }
         return;
       }
-      const task = await taskRunner.addFromCapture({ kind: classified.kind, url: classified.url });
+      const task = await taskRunner.addFromCapture({ kind: classified.kind, url: classified.url, source: 'clipboard' });
       broadcastTasks();
       log('tray clipboard add', task.id, classified.url.slice(0, 80));
     } catch (error) {
@@ -820,6 +977,7 @@ function startSubscriptionPolling(): void {
         saveDir: options.saveDir,
         priority: options.priority,
         mediaQuality: options.mediaQuality,
+        source: 'rss',
       });
       broadcastTasks();
       return task;
@@ -1098,15 +1256,28 @@ function normalizeSettings(raw: Partial<AppSettings>): AppSettings {
     retryDelayMs: Math.max(0, Math.floor(base.retryDelayMs ?? 3000)),
     hfCookie: String(base.hfCookie || ''),
     hfToken: String(base.hfToken || ''),
+    siteHeaders: (() => {
+      const parsed = parseSiteHeaders(base.siteHeaders);
+      return Object.keys(parsed.map).length ? JSON.stringify(parsed.map) : '';
+    })(),
     minimizeToTray: Boolean(base.minimizeToTray),
     requireApiToken: Boolean(base.requireApiToken),
     aria2cPath: String(base.aria2cPath || ''),
     enableBt: base.enableBt !== false,
     btTrackers: String(base.btTrackers || ''),
+    btTrackerSubscribeUrl: String(base.btTrackerSubscribeUrl || '').trim(),
     btMetadataTimeoutSec: Math.max(
       0,
       Math.min(3600, Math.floor(base.btMetadataTimeoutSec ?? 180)),
     ),
+    btSeedRatio: Math.max(0, Math.min(100, Number(base.btSeedRatio ?? 0) || 0)),
+    btSeedTimeMin: Math.max(0, Math.min(10080, Math.floor(Number(base.btSeedTimeMin ?? 0) || 0))),
+    btUploadLimitBps: Math.max(0, Math.floor(Number(base.btUploadLimitBps ?? 0) || 0)),
+    btSelectFiles: String(base.btSelectFiles || '').trim(),
+    webhookUrl: String(base.webhookUrl || '').trim(),
+    webhookSecret: String(base.webhookSecret || ''),
+    webhookEvents: String(base.webhookEvents || 'completed,failed').trim(),
+    pluginsEnabled: base.pluginsEnabled !== false,
     systemTakeoverEnabled: Boolean(base.systemTakeoverEnabled),
     clipboardTakeoverEnabled: Boolean(base.clipboardTakeoverEnabled),
     downloadMode:
@@ -1165,10 +1336,16 @@ async function applySettingsToRunner(runner: TaskRunner, next: AppSettings): Pro
     retryDelayMs: normalized.retryDelayMs,
     hfCookie: normalized.hfCookie,
     hfToken: normalized.hfToken,
+    siteHeaders: normalized.siteHeaders,
     aria2cPath: normalized.aria2cPath,
     enableBt: normalized.enableBt,
-    btTrackers: normalized.btTrackers,
+    btTrackers: effectiveBtTrackers(normalized),
     btMetadataTimeoutSec: normalized.btMetadataTimeoutSec,
+    btSeedRatio: normalized.btSeedRatio,
+    btSeedTimeMin: normalized.btSeedTimeMin,
+    btUploadLimitBps: normalized.btUploadLimitBps,
+    btSelectFiles: normalized.btSelectFiles,
+    pluginsEnabled: normalized.pluginsEnabled,
     adaptiveDegrade: normalized.adaptiveDegrade,
     cookieBrowser: normalized.cookieBrowser,
     cookieFile: normalized.cookieFile,
@@ -1187,6 +1364,11 @@ async function applySettingsToRunner(runner: TaskRunner, next: AppSettings): Pro
   buildAppMenu();
   refreshTrayMenu();
   refreshThumbarButtons();
+  if (normalized.btTrackerSubscribeUrl) {
+    void refreshTrackerSubscription(false).catch((error: unknown) =>
+      logError('tracker subscription refresh failed', error instanceof Error ? error.message : String(error)),
+    );
+  }
 }
 
 /** Report completion via system notification; strings follow the saved UI language. */
@@ -1288,6 +1470,43 @@ function registerIpc(runner: TaskRunner): void {
   });
 
   ipcMain.handle('tasks:list', async () => runner.list());
+  ipcMain.handle('rules:list', async () => getRuleStore().list());
+  ipcMain.handle('rules:save', async (_event, rule: DownloadRule) => {
+    const result = getRuleStore().upsert(rule);
+    runner.updateDeps({ rules: result.rules });
+    return result;
+  });
+  ipcMain.handle('rules:remove', async (_event, id: string) => {
+    if (typeof id !== 'string' || !id) throw new Error('[IPC] rule id required');
+    const ok = getRuleStore().remove(id);
+    runner.updateDeps({ rules: getRuleStore().list() });
+    return ok;
+  });
+  ipcMain.handle('rules:saveAll', async (_event, rules: unknown) => {
+    const next = getRuleStore().saveAll(rules);
+    runner.updateDeps({ rules: next });
+    return next;
+  });
+  ipcMain.handle('plugins:list', async (): Promise<PluginInfo[]> => getPluginManager().list());
+  ipcMain.handle('bt:updateTrackers', async () => refreshTrackerSubscription(true));
+  ipcMain.handle('plugins:reload', async (): Promise<PluginInfo[]> => getPluginManager().reload());
+  ipcMain.handle('plugins:openDir', async () => {
+    const dir = pluginsDir();
+    fs.mkdirSync(dir, { recursive: true });
+    await shell.openPath(dir);
+  });
+  ipcMain.handle('rules:preview', async (_event, url: string, source?: string) => {
+    if (typeof url !== 'string' || !url.trim()) return {};
+    return resolveRule(
+      getRuleStore().list(),
+      {
+        url: url.trim(),
+        filename: filenameFromUrl(url.trim()),
+        source: (source as RuleSource) || 'manual',
+      },
+      { downloadDir: loadSettings().downloadDir },
+    );
+  });
   ipcMain.handle(
     'tasks:addUrl',
     async (
@@ -1323,6 +1542,12 @@ function registerIpc(runner: TaskRunner): void {
           mediaSubtitles: options?.mediaSubtitles,
           mediaThumbnail: options?.mediaThumbnail,
           mediaAudioFormat: options?.mediaAudioFormat,
+          source: 'manual',
+          mirrors: options?.mirrors,
+          btSelectFiles: options?.btSelectFiles,
+          btSeedRatio: options?.btSeedRatio,
+          btSeedTimeMin: options?.btSeedTimeMin,
+          btUploadLimitBps: options?.btUploadLimitBps,
         },
         { skipDedupe: true },
       );
@@ -1646,6 +1871,44 @@ function registerIpc(runner: TaskRunner): void {
     await shell.openPath(resolved);
   });
 
+  ipcMain.handle('app:installUpdate', async (_event, filePath: string) => {
+    if (typeof filePath !== 'string' || !filePath) throw new Error('[IPC] path required');
+    const updatesDir = path.resolve(userDataDir(), 'updates');
+    const resolved = path.resolve(filePath);
+    if (!resolved.startsWith(updatesDir + path.sep)) throw new Error('[IPC] 不允许安装该路径');
+    if (!fs.existsSync(resolved)) throw new Error('[IPC] 安装包不存在');
+    if (process.platform !== 'win32') {
+      await shell.openPath(resolved);
+      return;
+    }
+    if (!app.isPackaged || process.env.PORTABLE_EXECUTABLE_FILE) {
+      throw new Error('[IPC] 便携版或开发模式不支持自动静默安装，请手动运行安装包');
+    }
+    if (!/\.exe$/i.test(resolved)) throw new Error('[IPC] 仅支持 .exe 安装包');
+    const currentExe = process.execPath;
+    const inProgramFiles = /^[A-Za-z]:\\Program Files/i.test(path.dirname(currentExe));
+    const nsFlags = inProgramFiles ? '/S /allusers' : '/S /currentuser';
+    const scriptPath = path.join(updatesDir, `install-${Date.now()}.cmd`);
+    const script = [
+      '@echo off',
+      `"${resolved}" ${nsFlags}`,
+      `start "" "${currentExe}"`,
+      '',
+    ].join('\r\n');
+    await fsp.writeFile(scriptPath, script, 'utf8');
+    const child = spawn('cmd.exe', ['/d', '/c', scriptPath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+    log('update install launched', path.basename(resolved));
+    setTimeout(() => {
+      isQuitting = true;
+      app.quit();
+    }, 500);
+  });
+
   ipcMain.handle('tasks:export', async (_event, ids?: string[]): Promise<string | null> => {
     const stamp = new Date().toISOString().slice(0, 10);
     const result = await dialog.showSaveDialog({
@@ -1804,6 +2067,7 @@ function startClipboardTakeoverMonitor(): void {
         const task = await taskRunner.addFromCapture({
           kind: classified.kind,
           url: classified.url,
+          source: 'clipboard',
         });
         broadcastTasks();
         log('clipboard takeover', task.id, classified.url.slice(0, 80));
@@ -1827,7 +2091,7 @@ function handleLocaldmProtocol(rawUrl: string): void {
       const decoded = decodeProtocolCapture(rawUrl);
       const payload = parseCaptureBody(JSON.stringify(decoded));
       if (!taskRunner) return;
-      const task = await taskRunner.addFromCapture(payload as CapturePayload);
+      const task = await taskRunner.addFromCapture({ ...payload, source: 'protocol' } as CapturePayload);
       broadcastTasks();
       try {
         if (Notification.isSupported()) {
@@ -1924,6 +2188,7 @@ if (!gotLock) {
       retryDelayMs: settings.retryDelayMs,
       hfCookie: settings.hfCookie,
       hfToken: settings.hfToken,
+      siteHeaders: settings.siteHeaders,
       hfConnectionCap: 4,
       aria2cPath: settings.aria2cPath,
       enableBt: settings.enableBt,
@@ -1933,11 +2198,17 @@ if (!gotLock) {
       askVideoQuality: settings.askVideoQuality,
       useNativeHls: settings.useNativeHls,
       downloadMode: settings.downloadMode,
-      btTrackers: settings.btTrackers,
+      btTrackers: effectiveBtTrackers(settings),
       btMetadataTimeoutSec: settings.btMetadataTimeoutSec,
+      btSeedRatio: settings.btSeedRatio,
+      btSeedTimeMin: settings.btSeedTimeMin,
+      btUploadLimitBps: settings.btUploadLimitBps,
+      btSelectFiles: settings.btSelectFiles,
+      rules: getRuleStore().list(),
       archiveOnComplete: settings.archiveOnComplete,
       archiveDir: settings.archiveDir,
       onTaskStatusSettled: handleTaskSettled,
+      onTaskCreated: handleTaskCreated,
     });
     taskRunner.on('tasks', () => {
       if (taskRunner && taskRunner.list().some((task) => isActiveTaskStatus(task.status))) {
@@ -1952,6 +2223,11 @@ if (!gotLock) {
     refreshUpdateAutoTimer();
     startTrafficSampler();
     startSubscriptionPolling();
+    if (settings.btTrackerSubscribeUrl) {
+      void refreshTrackerSubscription(false).catch((error: unknown) =>
+        logError('tracker subscription refresh failed', error instanceof Error ? error.message : String(error)),
+      );
+    }
 
     const makeApiServer = (port: number): LocalApiServer =>
       new LocalApiServer({
@@ -1964,7 +2240,7 @@ if (!gotLock) {
         onAudit: pushApiAudit,
         getSystemTakeoverEnabled: () => Boolean(loadSettings().systemTakeoverEnabled),
         onCapture: async (payload) => {
-          const task = await taskRunner!.addFromCapture(payload);
+          const task = await taskRunner!.addFromCapture({ ...payload, source: 'browser' });
           broadcastTasks();
           try {
             notifyTaskEvent('captured', task.filename || task.url.slice(0, 80));
@@ -2024,6 +2300,68 @@ if (!gotLock) {
         },
         tools: () => listTools(toolResolveOptions(loadSettings())),
         version: () => app.getVersion(),
+        rules: {
+          list: () => getRuleStore().list(),
+          save: (rule) => {
+            const result = getRuleStore().upsert(rule as DownloadRule);
+            taskRunner!.updateDeps({ rules: result.rules });
+            return result;
+          },
+          remove: (id) => {
+            const ok = getRuleStore().remove(id);
+            taskRunner!.updateDeps({ rules: getRuleStore().list() });
+            return ok;
+          },
+          saveAll: (rules) => {
+            const next = getRuleStore().saveAll(rules);
+            taskRunner!.updateDeps({ rules: next });
+            return next;
+          },
+          preview: (url, source) =>
+            resolveRule(
+              getRuleStore().list(),
+              {
+                url,
+                filename: filenameFromUrl(url),
+                source: (source as RuleSource) || 'manual',
+              },
+              { downloadDir: loadSettings().downloadDir },
+            ),
+        },
+        plugins: {
+          list: () => getPluginManager().list(),
+          reload: () => getPluginManager().reload(),
+        },
+        testWebhook: async () => {
+          const settingsNow = loadSettings();
+          const url = String(settingsNow.webhookUrl || '').trim();
+          if (!isValidWebhookUrl(url)) throw new Error('未配置有效的 Webhook URL（需 http/https）');
+          const now = new Date().toISOString();
+          const demoTask: DownloadTask = {
+            id: 'webhook-test',
+            url: 'https://example.com/localdm-webhook-test',
+            filename: 'localdm-webhook-test',
+            savePath: '',
+            category: 'other' as DownloadTask['category'],
+            status: 'completed',
+            totalBytes: 0,
+            doneBytes: 0,
+            speedBps: 0,
+            etaSeconds: null,
+            canResume: false,
+            mediaKind: 'unknown' as DownloadTask['mediaKind'],
+            segments: [],
+            headers: {},
+            createdAt: now,
+            updatedAt: now,
+          };
+          return deliverWebhook({
+            url,
+            secret: settingsNow.webhookSecret || undefined,
+            event: 'completed',
+            task: demoTask,
+          });
+        },
         settings: {
           get: () => loadSettings(),
           update: async (partial) => {

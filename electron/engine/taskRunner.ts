@@ -13,6 +13,9 @@ import type {
 } from '../../shared/types';
 import { isMediaAudioFormat, isYtDlpUrl, normalizeDownloadUrl } from '../../shared/media';
 import { normalizeTaskPriority } from '../../shared/types';
+import type { DownloadRule, RuleResolution, RuleSource } from '../../shared/rules';
+import { resolveRule } from '../../shared/rules';
+import { extractHttpCredentials, headersForUrl, mergeHeaderRecords } from '../../shared/siteHeaders';
 import { computeNextOccurrence, isValidRecurrenceRule, parseHHMM, resolveMissedRecurrence } from '../../shared/schedule';
 import { proxyForUrl } from '../../shared/proxy';
 import { prepareImportedTask } from '../../shared/taskTransfer';
@@ -24,6 +27,7 @@ import {
   isAllowedDownloadUrl,
   isHuggingFaceUrl,
   isMagnetUrl,
+  isRemoteProtocolUrl,
   isTorrentUrl,
   sanitizeFilename,
   uniqueFilename,
@@ -37,6 +41,8 @@ import {
   isStreamUrl,
 } from './mediaEngine';
 import { TorrentEngine, defaultAria2cPath } from './torrentEngine';
+import { ProtocolEngine } from './protocolEngine';
+import { normalizeSelectFiles } from './torrentEngine';
 import { HlsEngine, isHlsUrl } from './hlsEngine';
 import { loadTasksState, normalizeTasksForRestore, saveTasksState } from './taskPersistence';
 import {
@@ -73,11 +79,20 @@ export interface TaskRunnerDeps {
   maxConnectionsPerServer?: number;
   hfCookie?: string;
   hfToken?: string;
+  /** JSON map of per-site HTTP headers (see shared/siteHeaders.ts). */
+  siteHeaders?: string;
   hfConnectionCap?: number;
   aria2cPath?: string;
   enableBt?: boolean;
   btTrackers?: string;
   btMetadataTimeoutSec?: number;
+  btSeedRatio?: number;
+  btSeedTimeMin?: number;
+  btUploadLimitBps?: number;
+  btSelectFiles?: string;
+  pluginsEnabled?: boolean;
+  /** Ordered automation rules applied at task creation. */
+  rules?: DownloadRule[];
   adaptiveDegrade?: boolean;
   cookieBrowser?: string;
   cookieFile?: string;
@@ -88,11 +103,21 @@ export interface TaskRunnerDeps {
   archiveOnComplete?: boolean;
   archiveDir?: string;
   onTaskStatusSettled?: (task: DownloadTask, previousStatus: TaskStatus | undefined) => void;
+  /** Fired once a newly captured/created task has been persisted. */
+  onTaskCreated?: (task: DownloadTask) => void;
 }
 
 export function shouldUseTorrentEngine(task: Pick<DownloadTask, 'mediaKind' | 'url'>): boolean {
   if (task.mediaKind === 'torrent' || task.mediaKind === 'magnet') return true;
   return isMagnetUrl(task.url) || isTorrentUrl(task.url);
+}
+
+export function shouldUseProtocolEngine(
+  task: Pick<DownloadTask, 'mediaKind' | 'url' | 'mirrorUrls'>,
+): boolean {
+  if (shouldUseTorrentEngine(task)) return false;
+  if (isRemoteProtocolUrl(task.url)) return true;
+  return Array.isArray(task.mirrorUrls) && task.mirrorUrls.length > 0;
 }
 
 const ACTIVE_STATUSES = new Set<TaskStatus>(['probing', 'downloading', 'merging']);
@@ -127,6 +152,7 @@ export class TaskRunner extends EventEmitter {
   private readonly engine: RangeEngine;
   private readonly mediaEngine: MediaEngine;
   private readonly torrentEngine: TorrentEngine;
+  private readonly protocolEngine: ProtocolEngine;
   private readonly hlsEngine = new HlsEngine();
   private readonly tasks = new Map<string, DownloadTask>();
   private readonly starting = new Set<string>();
@@ -160,6 +186,7 @@ export class TaskRunner extends EventEmitter {
     this.mediaEngine.setCookieBrowser(deps.cookieBrowser);
     this.mediaEngine.setCookieFile(deps.cookieFile);
     this.torrentEngine = new TorrentEngine(defaultAria2cPath(appRoot, deps.aria2cPath));
+    this.protocolEngine = new ProtocolEngine(defaultAria2cPath(appRoot, deps.aria2cPath));
     this.torrentEngine.configure({
       aria2cPath: defaultAria2cPath(appRoot, deps.aria2cPath),
       userDataDir: deps.userDataDir,
@@ -293,6 +320,7 @@ export class TaskRunner extends EventEmitter {
     if (partial.aria2cPath !== undefined || partial.appRoot !== undefined) {
       this.torrentEngine.updatePath(defaultAria2cPath(appRoot, this.deps.aria2cPath));
       this.torrentEngine.configure({ aria2cPath: this.torrentEngine.path });
+      this.protocolEngine.updatePath(this.torrentEngine.path);
     }
     if (
       partial.btTrackers !== undefined ||
@@ -318,6 +346,10 @@ export class TaskRunner extends EventEmitter {
   setGlobalSpeedLimit(limitBps: number): void {
     this.engine.setGlobalSpeedLimit(Math.max(0, Math.floor(limitBps)));
     this.deps = { ...this.deps, globalSpeedLimitBps: Math.max(0, Math.floor(limitBps)) };
+  }
+
+  shutdownEngines(): void {
+    this.protocolEngine.shutdown();
   }
 
   mediaTools() {
@@ -389,6 +421,19 @@ export class TaskRunner extends EventEmitter {
     const current = this.tasks.get(taskId);
     if (!current) return undefined;
     return this.upsert({ ...current, ...partial });
+  }
+
+  /** Update a completed task's canonical path after a plugin moves its file. */
+  relocateCompletedFile(taskId: string, nextPath: string): DownloadTask | undefined {
+    const current = this.tasks.get(taskId);
+    if (!current || current.status !== 'completed' || !nextPath) return current;
+    this.reservePath(taskId, nextPath);
+    const updated = this.patch(taskId, {
+      savePath: nextPath,
+      filename: path.basename(nextPath),
+    });
+    this.persistNow();
+    return updated;
   }
 
   private activeCount(): number {
@@ -926,7 +971,15 @@ export class TaskRunner extends EventEmitter {
     if (this.deps.aria2cPath && !fs.existsSync(this.deps.aria2cPath)) {
       throw new Error('[TaskRunner] 未找到 aria2c：请在设置中修正 aria2c 路径，或安装到 resources/bin');
     }
-    const saveDir = path.join(this.deps.downloadDir, task.category || 'torrent');
+    if (!fs.existsSync(aria2)) {
+      const msg = `[TaskRunner] 未找到 aria2c（${aria2}）。FTP/SFTP/WebDAV 与镜像回退需要 aria2c，请在设置 → 进阶安装 aria2c。`;
+      if (!this.deps.aria2cPath) {
+        // bare command on PATH is allowed; spawn error will surface clearly if absent
+      } else {
+        throw new Error(msg);
+      }
+    }
+    const saveDir = task.savePath ? path.dirname(task.savePath) : path.join(this.deps.downloadDir, task.category || 'torrent');
     await fsp.mkdir(saveDir, { recursive: true });
     if (this.pauseRequests.has(task.id) || this.cancelling.has(task.id)) return;
     const limitBps = effectiveMediaLimitBps(task.speedLimitBps, this.deps.globalSpeedLimitBps);
@@ -986,6 +1039,10 @@ export class TaskRunner extends EventEmitter {
             this.deps.btMetadataTimeoutSec && this.deps.btMetadataTimeoutSec > 0
               ? this.deps.btMetadataTimeoutSec * 1000
               : undefined,
+          seedTimeMin: task.btSeedTimeMin ?? this.deps.btSeedTimeMin ?? 0,
+          seedRatio: task.btSeedRatio ?? this.deps.btSeedRatio ?? 0,
+          uploadLimitBps: task.btUploadLimitBps ?? this.deps.btUploadLimitBps ?? 0,
+          selectFiles: task.btSelectFiles ?? this.deps.btSelectFiles ?? '',
         },
         {
           onProgress: (progress) => {
@@ -994,6 +1051,11 @@ export class TaskRunner extends EventEmitter {
               totalBytes: progress.totalBytes || this.tasks.get(taskRef.id)?.totalBytes || 0,
               speedBps: progress.speedBps,
               etaSeconds: progress.etaSeconds,
+              btUploadSpeedBps: progress.uploadSpeedBps,
+              btShareRatio: progress.shareRatio,
+              btPiecesDone: progress.piecesDone,
+              btPiecesTotal: progress.piecesTotal,
+              btSeeding: progress.seeding,
             });
           },
           onStatus: (status, error) => {
@@ -1037,6 +1099,90 @@ export class TaskRunner extends EventEmitter {
     }
   }
 
+  private async beginProtocol(task: DownloadTask): Promise<void> {
+    const saveDir = path.dirname(task.savePath);
+    await fsp.mkdir(saveDir, { recursive: true });
+    if (this.pauseRequests.has(task.id) || this.cancelling.has(task.id)) return;
+    const limitBps = effectiveMediaLimitBps(task.speedLimitBps, this.deps.globalSpeedLimitBps);
+    const sources = [task.url, ...(task.mirrorUrls || [])].filter(Boolean);
+    // aria2 applies --header to every HTTP source. Only forward task headers when all
+    // mirrors share the primary host so cookies/auth tokens cannot leak to third-party mirrors.
+    let primaryHost = '';
+    try {
+      primaryHost = new URL(task.url).hostname.toLowerCase();
+    } catch {
+      primaryHost = '';
+    }
+    const mirrorsSameHost = (task.mirrorUrls || []).every((mirror) => {
+      try {
+        const parsed = new URL(mirror);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+          ? parsed.hostname.toLowerCase() === primaryHost
+          : true;
+      } catch {
+        return false;
+      }
+    });
+    const protocolHeaders = mirrorsSameHost ? task.headers : {};
+    const taskRef = task;
+    try {
+      await this.protocolEngine.download(
+        {
+          taskId: task.id,
+          saveDir,
+          sources,
+          filename: task.filename,
+          limitRateBps: limitBps,
+          proxy: this.deps.httpProxy,
+          headers: protocolHeaders,
+        },
+        {
+          onProgress: (progress) => {
+            const etaSeconds =
+              progress.speedBps > 0 && progress.totalBytes > progress.doneBytes
+                ? (progress.totalBytes - progress.doneBytes) / progress.speedBps
+                : progress.etaSeconds;
+            this.patch(taskRef.id, {
+              doneBytes: progress.doneBytes,
+              totalBytes: progress.totalBytes || this.tasks.get(taskRef.id)?.totalBytes || 0,
+              speedBps: progress.speedBps,
+              etaSeconds,
+            });
+          },
+          onStatus: (status, error) => {
+            const mapped: DownloadTask['status'] =
+              status === 'starting'
+                ? 'probing'
+                : status === 'downloading'
+                  ? 'downloading'
+                  : status === 'completed'
+                    ? 'completed'
+                    : status === 'failed'
+                      ? 'failed'
+                      : 'paused';
+            this.handleEngineStatus(taskRef.id, mapped, error);
+          },
+          onLog: (line) => {
+            if (!line) return;
+            try {
+              logTask(taskRef.id, 'protocol', line.slice(0, 400));
+            } catch {
+              /* ignore */
+            }
+          },
+          onOutputFile: (filePath) => {
+            this.reservePath(taskRef.id, filePath);
+            this.patch(taskRef.id, { savePath: filePath, filename: path.basename(filePath) });
+          },
+        },
+      );
+    } catch (error) {
+      const current = this.tasks.get(taskRef.id);
+      if (!current || current.status === 'failed' || current.status === 'paused' || current.status === 'cancelled') return;
+      throw error;
+    }
+  }
+
   private async resolveTorrentOutput(taskId: string, dir: string): Promise<void> {
     try {
       const entries = await fsp.readdir(dir, { withFileTypes: true });
@@ -1068,6 +1214,7 @@ export class TaskRunner extends EventEmitter {
       this.engine.isRunning(taskId) ||
       this.mediaEngine.isRunning(taskId) ||
       this.torrentEngine.isRunning(taskId) ||
+      this.protocolEngine.isRunning(taskId) ||
       this.hlsEngine.isRunning(taskId) ||
       this.starting.has(taskId)
     ) {
@@ -1093,6 +1240,8 @@ export class TaskRunner extends EventEmitter {
       this.patch(taskId, { status: 'queued', error: undefined });
       if (shouldUseTorrentEngine(task)) {
         await this.beginTorrent(task);
+      } else if (shouldUseProtocolEngine(task)) {
+        await this.beginProtocol(task);
       } else if (shouldUseNativeHls(task, this.deps.useNativeHls !== false)) {
         await this.beginNativeHls(task);
       } else if (shouldUseMediaEngine(task)) {
@@ -1117,6 +1266,10 @@ export class TaskRunner extends EventEmitter {
     if (this.torrentEngine.isRunning(taskId)) {
       if (cancel) this.torrentEngine.cancel(taskId);
       else this.torrentEngine.pause(taskId);
+    }
+    if (this.protocolEngine.isRunning(taskId)) {
+      if (cancel) this.protocolEngine.cancel(taskId);
+      else this.protocolEngine.pause(taskId);
     }
     if (this.mediaEngine.isRunning(taskId)) {
       if (cancel) this.mediaEngine.cancel(taskId);
@@ -1147,7 +1300,8 @@ export class TaskRunner extends EventEmitter {
   }
 
   private applyAuthHeaders(url: string, headers: Record<string, string>): Record<string, string> {
-    const next = { ...headers };
+    const siteDefaults = headersForUrl(this.deps.siteHeaders || '', url);
+    const next = mergeHeaderRecords(siteDefaults, headers);
     if (!isHuggingFaceUrl(url)) return next;
     const cookie = (this.deps.hfCookie || '').trim();
     const token = (this.deps.hfToken || '').trim();
@@ -1177,17 +1331,23 @@ export class TaskRunner extends EventEmitter {
       );
       if (existing) return existing;
     }
-    const rawUrl = normalizeDownloadUrl(payload.url);
+    let rawUrl = normalizeDownloadUrl(payload.url);
+    let credentialAuth: string | undefined;
+    const credentialUrl = extractHttpCredentials(rawUrl);
+    if (credentialUrl.authorization) {
+      rawUrl = credentialUrl.url;
+      credentialAuth = credentialUrl.authorization;
+    }
     const magnet = isMagnetUrl(rawUrl);
     const localTorrent =
       !magnet && payload.kind === 'torrent' && path.isAbsolute(rawUrl) && fs.existsSync(rawUrl);
     const torrentish = magnet || localTorrent || isTorrentUrl(rawUrl);
     if (!magnet && !localTorrent && !isAllowedDownloadUrl(rawUrl)) {
       throw new Error(
-        `[TaskRunner] url rejected (http/https/magnet only) url=${rawUrl.slice(0, 80)}`,
+        `[TaskRunner] url rejected (http/https/ftp/ftps/sftp/webdav/webdavs/magnet only) url=${rawUrl.slice(0, 80)}`,
       );
     }
-    const filename = sanitizeFilename(
+    const baseFilename = sanitizeFilename(
       payload.suggestedFilename ||
         (localTorrent
           ? path.basename(rawUrl)
@@ -1204,17 +1364,35 @@ export class TaskRunner extends EventEmitter {
       : platform
         ? 'video-platform'
         : payload.kind;
+    const source: RuleSource = payload.source || 'manual';
+    // Rule engine: first matching enabled rule; explicit per-task fields win.
+    const resolvedRule: RuleResolution = torrentish
+      ? {}
+      : resolveRule(
+          this.deps.rules || [],
+          { url: rawUrl, filename: baseFilename, source },
+          { downloadDir: this.deps.downloadDir },
+        );
+    const filename = sanitizeFilename(resolvedRule.filename || baseFilename);
     const category =
       payload.category ||
+      resolvedRule.category ||
       (torrentish ? 'torrent' : platform ? 'video' : categoryFromFilename(filename));
     const saveDir = payload.saveDir?.trim()
       ? payload.saveDir.trim()
-      : path.join(this.deps.downloadDir, category);
+      : resolvedRule.saveDir?.trim()
+        ? resolvedRule.saveDir.trim()
+        : path.join(this.deps.downloadDir, category);
     await fsp.mkdir(saveDir, { recursive: true });
     const useMedia =
       !torrentish &&
+      !isRemoteProtocolUrl(rawUrl) &&
       (platform || isStreamUrl(rawUrl) || isHlsUrl(rawUrl));
-    const headers = torrentish ? {} : this.applyAuthHeaders(rawUrl, payload.headers ?? {});
+    const explicitHeaders: Record<string, string> = { ...(payload.headers ?? {}) };
+    if (credentialAuth && !Object.keys(explicitHeaders).some((key) => key.toLowerCase() === 'authorization')) {
+      explicitHeaders.Authorization = credentialAuth;
+    }
+    const headers = torrentish ? {} : this.applyAuthHeaders(rawUrl, explicitHeaders);
     const mediaTitle = useMedia && payload.title ? sanitizeFilename(payload.title) : '';
     const taskId = randomUUID();
     let finalName = applyContentTypeExtension(
@@ -1222,6 +1400,18 @@ export class TaskRunner extends EventEmitter {
       null,
     );
     finalName = this.claimSavePath(taskId, saveDir, finalName);
+    const mirrors: string[] = [];
+    const seenMirrors = new Set<string>([rawUrl]);
+    for (const candidate of [...(payload.mirrors || []), ...(resolvedRule.mirrors || [])]) {
+      const cleaned = normalizeDownloadUrl(String(candidate || '').trim());
+      if (!cleaned || seenMirrors.has(cleaned) || !isAllowedDownloadUrl(cleaned)) continue;
+      if (magnet || localTorrent) continue;
+      seenMirrors.add(cleaned);
+      mirrors.push(cleaned);
+      if (mirrors.length >= 8) break;
+    }
+    const btSelectFiles = normalizeSelectFiles(payload.btSelectFiles);
+    const startPaused = Boolean(payload.startPaused || resolvedRule.startPaused);
     const repeatRule =
       isValidRecurrenceRule(payload.repeatRule) && payload.repeatRule !== 'none'
         ? payload.repeatRule
@@ -1253,8 +1443,23 @@ export class TaskRunner extends EventEmitter {
       doneBytes: 0,
       speedBps: 0,
       etaSeconds: null,
-      canResume: useMedia || torrentish,
+      canResume: useMedia || torrentish || isRemoteProtocolUrl(rawUrl) || mirrors.length > 0,
       mediaKind,
+      source,
+      ruleId: resolvedRule.ruleId,
+      ruleName: resolvedRule.ruleName,
+      mirrorUrls: mirrors.length ? mirrors : undefined,
+      btSelectFiles: btSelectFiles || undefined,
+      btSeedRatio: Number.isFinite(Number(payload.btSeedRatio)) && Number(payload.btSeedRatio) > 0
+        ? Number(payload.btSeedRatio)
+        : undefined,
+      btSeedTimeMin: Number.isFinite(Number(payload.btSeedTimeMin)) && Number(payload.btSeedTimeMin) > 0
+        ? Number(payload.btSeedTimeMin)
+        : undefined,
+      btUploadLimitBps: Number.isFinite(Number(payload.btUploadLimitBps)) && Number(payload.btUploadLimitBps) > 0
+        ? Math.floor(Number(payload.btUploadLimitBps))
+        : undefined,
+      speedLimitBps: resolvedRule.speedLimitBps,
       mediaQuality:
         platform || isHlsUrl(rawUrl)
           ? this.deps.defaultMediaQuality || 'best'
@@ -1274,7 +1479,7 @@ export class TaskRunner extends EventEmitter {
       segments: [],
       headers,
       retryCount: 0,
-      priority: normalizeTaskPriority(payload.priority),
+      priority: payload.priority !== undefined ? normalizeTaskPriority(payload.priority) : resolvedRule.priority ?? 1,
       expectedSha256: normalizeSha256(payload.expectedSha256),
       scheduledAt,
       createdAt: new Date().toISOString(),
@@ -1283,13 +1488,26 @@ export class TaskRunner extends EventEmitter {
     if (task.scheduledAt && Date.parse(task.scheduledAt) <= Date.now()) task.scheduledAt = undefined;
     this.upsert(task);
     logTask(task.id, 'created', rawUrl, 'save', task.savePath);
-    if (payload.startPaused) {
-      this.patch(task.id, { status: 'paused' });
+    if (task.ruleId) logTask(task.id, 'rule', `${task.ruleId} ${task.ruleName || ''}`.trim());
+    if (startPaused) {
+      const pausedTask = this.patch(task.id, { status: 'paused' })!;
       logTask(task.id, 'startPaused');
-      return this.tasks.get(task.id)!;
+      this.notifyTaskCreated(pausedTask);
+      return pausedTask;
     }
     this.promoteQueue();
-    return this.tasks.get(task.id)!;
+    const createdTask = this.tasks.get(task.id)!;
+    this.notifyTaskCreated(createdTask);
+    return createdTask;
+  }
+
+  private notifyTaskCreated(task: DownloadTask): void {
+    if (!this.deps.onTaskCreated) return;
+    try {
+      this.deps.onTaskCreated(task);
+    } catch (error) {
+      console.error(`[TaskRunner] onTaskCreated failed id=${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   async addUrl(
@@ -1331,6 +1549,11 @@ export class TaskRunner extends EventEmitter {
     mediaSubtitles?: boolean;
     mediaThumbnail?: boolean;
     mediaAudioFormat?: MediaAudioFormat;
+    mirrors?: string[];
+    btSelectFiles?: string;
+    btSeedRatio?: number;
+    btSeedTimeMin?: number;
+    btUploadLimitBps?: number;
   }): Promise<DownloadTask> {
     const task = await this.addFromCapture(
       {
@@ -1352,6 +1575,12 @@ export class TaskRunner extends EventEmitter {
         mediaSubtitles: input.mediaSubtitles,
         mediaThumbnail: input.mediaThumbnail,
         mediaAudioFormat: input.mediaAudioFormat,
+        source: 'api',
+        mirrors: input.mirrors,
+        btSelectFiles: input.btSelectFiles,
+        btSeedRatio: input.btSeedRatio,
+        btSeedTimeMin: input.btSeedTimeMin,
+        btUploadLimitBps: input.btUploadLimitBps,
       },
       { skipDedupe: true },
     );
@@ -1520,6 +1749,7 @@ export class TaskRunner extends EventEmitter {
       this.engine.isRunning(taskId) ||
       this.mediaEngine.isRunning(taskId) ||
       this.torrentEngine.isRunning(taskId) ||
+      this.protocolEngine.isRunning(taskId) ||
       this.hlsEngine.isRunning(taskId)
     ) {
       return;
@@ -1548,6 +1778,7 @@ export class TaskRunner extends EventEmitter {
       this.engine.isRunning(taskId) ||
       this.mediaEngine.isRunning(taskId) ||
       this.torrentEngine.isRunning(taskId) ||
+      this.protocolEngine.isRunning(taskId) ||
       this.hlsEngine.isRunning(taskId);
     if (!anyRunning && !this.starting.has(taskId)) {
       // Queued (or waiting for its schedule) but not yet started: flip to paused.
@@ -1585,6 +1816,7 @@ export class TaskRunner extends EventEmitter {
       this.engine.isRunning(taskId) ||
       this.mediaEngine.isRunning(taskId) ||
       this.torrentEngine.isRunning(taskId) ||
+      this.protocolEngine.isRunning(taskId) ||
       this.hlsEngine.isRunning(taskId)
     ) {
       return;
@@ -1614,6 +1846,7 @@ export class TaskRunner extends EventEmitter {
       !this.torrentEngine.isRunning(taskId) &&
       !this.mediaEngine.isRunning(taskId) &&
       !this.engine.isRunning(taskId) &&
+      !this.protocolEngine.isRunning(taskId) &&
       !this.hlsEngine.isRunning(taskId)
     ) {
       this.cancelling.delete(taskId);
@@ -1709,6 +1942,7 @@ export class TaskRunner extends EventEmitter {
       (this.engine.isRunning(taskId) ||
         this.mediaEngine.isRunning(taskId) ||
         this.torrentEngine.isRunning(taskId) ||
+        this.protocolEngine.isRunning(taskId) ||
         this.hlsEngine.isRunning(taskId)) &&
       Date.now() < deadline
     ) {

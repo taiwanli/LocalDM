@@ -3,8 +3,8 @@
 [![CI](https://github.com/taiwanli/LocalDM/actions/workflows/ci.yml/badge.svg)](https://github.com/taiwanli/LocalDM/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**LocalDM** 是一款面向 Windows 的开源多线程下载管理器（当前版本 1.4.0）。  
-基于 Electron + React + TypeScript，自研 Range 分段引擎，可配合可选的 yt-dlp / ffmpeg / aria2c，覆盖直链多线程下载、视频站点下载与 BT/磁力任务。
+**LocalDM** 是一款面向 Windows 的开源多线程下载管理器（当前版本 1.7.0）。  
+基于 Electron + React + TypeScript，自研 Range 分段引擎，可配合可选的 yt-dlp / ffmpeg / aria2c，覆盖直链多线程下载、视频站点下载、FTP/SFTP/WebDAV 协议下载与 BT/磁力任务，并提供下载规则、Webhook、插件、CLI 与 MCP 接口。
 
 > 个人本机使用场景优先设计：打开 → 粘贴链接 → 开始下载。无付费墙、无账号体系。
 
@@ -16,7 +16,12 @@
 - **完成后处理**：自动计算 SHA-256（可填期望值校验）、移动到归档目录、全部任务结束后睡眠/休眠/关机/退出
 - **外部工具一键管理**：设置中检测 yt-dlp / ffmpeg / aria2c 版本，并可直接下载、更新到用户目录
 - **视频与流媒体**：可选 yt-dlp 解析站点页面；HLS（m3u8）本地合并
-- **BT / 磁力**：可选 aria2c 引擎（设置中开启）
+- **BT / 磁力**：可选 aria2c 引擎（设置中开启）；支持 Tracker 订阅抓取与缓存、做种比例/时长、上传限速、文件选择与分片进度
+- **协议与镜像（v1.6.0）**：支持 FTP / FTPS / SFTP / WebDAV / WebDAVS；支持多镜像顺序回退、HTTP 内嵌凭据转 Basic 认证、按站点自定义请求头
+- **下载规则（v1.5.0）**：侧栏“下载规则”可按 URL、来源与大小匹配保存目录、文件名模板、分类、优先级、限速与镜像；支持规则预览
+- **Webhook 通知（v1.7.0）**：任务完成/失败/暂停/取消可投递 HMAC-SHA256 签名的 Webhook；设置页可发送测试事件
+- **插件接口（v1.7.0）**：在用户数据目录放置 `manifest.json` 与 `entry.js` 可监听任务事件并执行通知、复制或移动文件
+- **CLI 与 MCP（v1.7.0）**：内置 `localdm` 命令行与 `localdm-mcp` stdio JSON-RPC 服务，便于脚本和 AI 工具调用
 - **浏览器扩展（MV3）**：右键送入桌面端、资源嗅探、下载接管提示
 - **本地 HTTP API**：默认 `127.0.0.1:37280`，供扩展与本机工具调用
 - **批量与拖拽导入**：拖入链接或 .torrent 文件即可添加；粘贴多行/分享文本自动提取多条链接；重复链接可选询问/跳过/新建副本/覆盖
@@ -27,7 +32,8 @@
 - **本地 API 扩展**：`/stats`、`/tools`、任务重试与更多创建参数（优先级、校验、保存目录、清晰度、暂停/定时）
 - **自更新与双语**：关于页检查 GitHub Releases 并校验下载安装包；界面支持简体中文 / English
 - **液态玻璃 UI（v1.4.0）**：基于 Glisse 与 Motion 重构主界面、13 个 UI 组件与 8 个弹窗；明暗主题、8 套强调色、环境光背景、弹簧动效；设置中可开启“减少透明效果”关闭背景模糊与折射，任务列表支持三栏布局、分类筛选与分页（每页 50/100/200/500）
-- **更新通道与后台检查（v1.3.0）**：设置中可选稳定版 / 预发布通道，后台每 6 小时自动检查，可选自动下载安装包；GitHub Actions 标签推送自动构建并发布 Release 与 `SHA256SUMS.txt`
+- **更新通道与后台检查（v1.3.0 / v1.5.0）**：设置中可选稳定版 / 预发布通道，后台每 6 小时自动检查，可选自动下载安装包；关于页可下载并静默安装更新后重启；GitHub Actions 标签推送自动构建并发布 Release 与 `SHA256SUMS.txt`
+- **浏览器接管 2.0（v1.5.0）**：扩展 0.4.0 提供 Chrome MV3 与 Firefox 115+ 清单，`npm run build:extension` 生成两个 zip 包
 - **播放列表批量下载（v1.3.0）**：添加弹窗可解析 yt-dlp 播放列表 / 合集，勾选条目批量入队
 - **媒体附加选项（v1.3.0）**：yt-dlp 下载可附带字幕（转 SRT，有 ffmpeg 时嵌入）、封面缩略图与仅音频提取（mp3 / m4a / opus / flac / wav）
 - **周期性定时计划（v1.3.0）**：任务支持每天 / 工作日 / 每周定时重复，可设置错过时段是否立即补跑
@@ -117,6 +123,44 @@ npm run dev:electron
 | `npm start` | 构建并启动 |
 | `npm run pack:win` | 打包 Windows 安装版 + 便携版 → `release/` |
 | `npm run e2e` | 构建后启动真实 Electron 窗口执行端到端测试（需要本机 Electron 运行时，Linux/无显示环境不支持） |
+| `npm run build:extension` | 生成 Chrome 与 Firefox 扩展 zip 包到 `release/` |
+| `npm run cli -- <命令>` | 运行 LocalDM CLI（也安装为 `localdm`）；需要桌面端正在运行并配置 Token |
+| `npm run mcp` | 启动 LocalDM MCP stdio 服务（也安装为 `localdm-mcp`） |
+
+### CLI 与 MCP
+
+LocalDM 运行时监听本地 API（默认 `127.0.0.1:37280`）。CLI 从 `--token`、环境变量 `LOCALDM_TOKEN` 或用户数据目录的 `api-token` 文件读取令牌，也支持 `LOCALDM_PORT`、`LOCALDM_HOST` 与 `LOCALDM_USER_DATA` 环境变量。
+
+```powershell
+# 状态与任务
+npm run cli -- status --json
+npm run cli -- list
+npm run cli -- add https://example.com/file.zip --mirror https://mirror.example.com/file.zip --save-dir D:\Downloads
+npm run cli -- pause <taskId>
+npm run cli -- resume <taskId>
+npm run cli -- retry <taskId>
+npm run cli -- remove <taskId> --delete-files
+
+# 规则、插件与设置
+npm run cli -- rules list
+npm run cli -- rules preview https://example.com/video.mp4
+npm run cli -- rules export rules.json
+npm run cli -- plugins list
+npm run cli -- plugins reload
+npm run cli -- settings
+npm run cli -- webhook-test
+
+# MCP（stdio 按行分隔 JSON-RPC）
+npm run mcp
+```
+
+MCP 服务提供工具：`localdm_status`、`localdm_list_tasks`、`localdm_get_task`、`localdm_add_task`、`localdm_pause_task`、`localdm_resume_task`、`localdm_retry_task`、`localdm_remove_task`、`localdm_list_rules`、`localdm_preview_rule`、`localdm_save_rule`、`localdm_remove_rule`、`localdm_get_settings`、`localdm_list_plugins`。
+
+### 规则、Webhook 与插件
+
+- **下载规则**：侧栏“下载规则”或 `/rules` API 管理。规则字段包括 URL 模式、来源、大小上下限、优先级、保存目录、文件名模板、分类与镜像；模板支持 `{name}`、`{ext}`、`{date}`、`{index}`、`{host}`。
+- **Webhook**：在设置页填写地址与密钥，勾选事件；请求头包含 `X-LocalDM-Event`、`X-LocalDM-Timestamp` 与 `X-LocalDM-Signature`（`HMAC-SHA256(timestamp + "." + body)`）。
+- **插件**：将插件目录放入 `<userData>/LocalDM/plugins/<id>/`，目录名即插件 ID。`manifest.json` 需声明 `hooks`（可选 `onTaskAdded`、`onTaskCompleted`、`onTaskFailed`）以及 `name`、`version`、`entry`（默认 `index.js`，也可以是 `entry.js`）与 `enabled`（默认 `true`）。入口脚本通过 `registerHook('onTaskCompleted', function (ctx) { return { notify: '完成', copyTo: 'D:/Archive' }; })` 注册同步处理函数，可返回 `notify`、`copyTo` 或 `moveTo`。插件在 `node:vm` 受限上下文中同步执行，不能使用 `require`、`process` 或 `fetch`；vm 仅作纵深防御，不保证隔离恶意代码，请只运行可信插件。
 
 ### 目录结构
 
@@ -142,6 +186,9 @@ resources/bin 可选外部工具（不入库）
 - `traffic-stats.json` — 流量累计与速度采样
 - `subscriptions.json` — RSS / Atom 订阅源与已见条目
 - `api-audit.json` — 本地 API 最近访问审计
+- `rules.json` — 下载规则
+- `plugins/<id>/` — 用户插件目录
+- `tracker-subscription.json` — BT Tracker 订阅缓存
 
 ## 架构概览
 

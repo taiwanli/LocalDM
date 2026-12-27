@@ -97,9 +97,19 @@ export function SettingsDialog({
     enableBt: settings.enableBt !== false,
     aria2cPath: settings.aria2cPath || '',
     btTrackers: settings.btTrackers || '',
+    btTrackerSubscribeUrl: settings.btTrackerSubscribeUrl || '',
+    btSeedRatio: settings.btSeedRatio ?? 0,
+    btSeedTimeMin: settings.btSeedTimeMin ?? 0,
+    btUploadLimitBps: settings.btUploadLimitBps ?? 0,
+    btSelectFiles: settings.btSelectFiles || '',
+    webhookUrl: settings.webhookUrl || '',
+    webhookSecret: settings.webhookSecret || '',
+    webhookEvents: settings.webhookEvents || 'completed,failed',
+    pluginsEnabled: settings.pluginsEnabled !== false,
     btMetadataTimeoutSec: settings.btMetadataTimeoutSec ?? 180,
     hfCookie: settings.hfCookie || '',
     hfToken: settings.hfToken || '',
+    siteHeaders: settings.siteHeaders || '',
     httpProxy: settings.httpProxy || '',
     proxyType: settings.proxyType || 'http',
     proxyHost: settings.proxyHost || '',
@@ -132,6 +142,8 @@ export function SettingsDialog({
   const [proxyTestBusy, setProxyTestBusy] = useState(false);
   const [proxyTestResult, setProxyTestResult] = useState<string | null>(null);
   const [apiTokenValue, setApiTokenValue] = useState<string>('');
+  const [trackerBusy, setTrackerBusy] = useState(false);
+  const [trackerMessage, setTrackerMessage] = useState<string | null>(null);
   const [auditEntries, setAuditEntries] = useState<ApiAuditEntry[] | null>(null);
 
   const proxyDisplay = useMemo(
@@ -191,11 +203,21 @@ export function SettingsDialog({
         retryDelayMs: clampInt(draft.retryDelayMs, 0, 600_000, 3000),
         hfCookie: draft.hfCookie.trim(),
         hfToken: draft.hfToken.trim(),
+        siteHeaders: (draft.siteHeaders || '').trim(),
         minimizeToTray: draft.minimizeToTray,
         requireApiToken: draft.requireApiToken,
         aria2cPath: draft.aria2cPath.trim(),
         enableBt: draft.enableBt,
         btTrackers: draft.btTrackers || '',
+        btTrackerSubscribeUrl: (draft.btTrackerSubscribeUrl || '').trim(),
+        btSeedRatio: Math.max(0, Number(draft.btSeedRatio) || 0),
+        btSeedTimeMin: Math.max(0, Math.floor(Number(draft.btSeedTimeMin) || 0)),
+        btUploadLimitBps: Math.max(0, Math.floor(Number(draft.btUploadLimitBps) || 0)),
+        btSelectFiles: (draft.btSelectFiles || '').trim(),
+        webhookUrl: (draft.webhookUrl || '').trim(),
+        webhookSecret: draft.webhookSecret || '',
+        webhookEvents: (draft.webhookEvents || 'completed,failed').trim(),
+        pluginsEnabled: draft.pluginsEnabled !== false,
         btMetadataTimeoutSec: draft.btMetadataTimeoutSec ?? 180,
         accent: draft.accent || 'blue',
         systemTakeoverEnabled: draft.systemTakeoverEnabled,
@@ -881,6 +903,21 @@ export function SettingsDialog({
                       </span>
                     </label>
                     <label className="field">
+                      <span>按站点自定义请求头（JSON，可选）</span>
+                      <textarea
+                        className="input mono"
+                        rows={4}
+                        value={draft.siteHeaders || ''}
+                        onChange={(event) => update('siteHeaders', event.target.value)}
+                        placeholder={'{\n  "example.com": { "Referer": "https://example.com/" },\n  "*.cdn.example.com": { "X-Token": "abc" }\n}'}
+                        spellCheck={false}
+                        style={{ height: 'auto', minHeight: 88, paddingTop: 8, resize: 'vertical' }}
+                      />
+                      <span className="field-hint">
+                        精确域名优先于 *. 通配子域；Cookie/Referer/User-Agent 等会随任务请求发送，保存时会过滤无效或受限请求头（如 Host、Content-Length）。含凭据的 http(s) 链接会自动转为 Basic Authorization，不把密码留在任务 URL 里。
+                      </span>
+                    </label>
+                    <label className="field">
                       <span>yt-dlp 路径</span>
                       <input
                         className="input mono"
@@ -955,6 +992,93 @@ export function SettingsDialog({
                       与内置公共 tracker 合并；建议优先保留 HTTP tracker。
                     </span>
                   </label>
+                  <div className="grid-2">
+                    <label className="field">
+                      <span>Tracker 订阅地址（HTTP/HTTPS，可选）</span>
+                      <input
+                        className="input mono"
+                        value={draft.btTrackerSubscribeUrl || ''}
+                        onChange={(event) => update('btTrackerSubscribeUrl', event.target.value)}
+                        placeholder="https://example.com/trackers.txt 或 JSON"
+                        spellCheck={false}
+                      />
+                      <span className="field-hint">
+                        缓存 24 小时自动刷新，也可立即更新；仅接受 udp/http/https/ws/wss tracker，最多 200 条。
+                      </span>
+                    </label>
+                    <div className="field">
+                      <span>订阅操作</span>
+                      <AppButton
+                        variant="glass"
+                        size="sm"
+                        loading={trackerBusy}
+                        onClick={() => {
+                          if (!window.localdm?.updateTrackerSubscription) return;
+                          setTrackerBusy(true);
+                          setTrackerMessage(null);
+                          window.localdm
+                            .updateTrackerSubscription()
+                            .then((res) =>
+                              setTrackerMessage(`已更新 ${res.count} 条 tracker（${new Date(res.updatedAt).toLocaleString()}）`),
+                            )
+                            .catch((err: unknown) =>
+                              setTrackerMessage(err instanceof Error ? err.message : String(err)),
+                            )
+                            .finally(() => setTrackerBusy(false));
+                        }}
+                      >
+                        立即更新 Tracker 订阅
+                      </AppButton>
+                      {trackerMessage && <span className="field-hint">{trackerMessage}</span>}
+                    </div>
+                  </div>
+                  <div className="grid-2">
+                    <label className="field">
+                      <span>默认做种比例（0=不限）</span>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={0}
+                        max={100}
+                        step={0.1}
+                        value={draft.btSeedRatio ?? 0}
+                        onChange={(event) => update('btSeedRatio', Number(event.target.value))}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>默认做种时长（分钟，0=不限）</span>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={0}
+                        max={10080}
+                        value={draft.btSeedTimeMin ?? 0}
+                        onChange={(event) => update('btSeedTimeMin', Number(event.target.value))}
+                      />
+                    </label>
+                  </div>
+                  <div className="grid-2">
+                    <label className="field">
+                      <span>BT 上传限速（bytes/s，0=不限）</span>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={0}
+                        value={draft.btUploadLimitBps ?? 0}
+                        onChange={(event) => update('btUploadLimitBps', Number(event.target.value))}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>默认只下载种子内文件（如 1,3-5，留空=全部）</span>
+                      <input
+                        className="input mono"
+                        value={draft.btSelectFiles || ''}
+                        onChange={(event) => update('btSelectFiles', event.target.value)}
+                        placeholder="1,3-5"
+                        spellCheck={false}
+                      />
+                    </label>
+                  </div>
                   <label className="check">
                     <input
                       type="checkbox"
@@ -1164,6 +1288,57 @@ export function SettingsDialog({
                       onChange={(event) => update('apiPort', Number(event.target.value))}
                     />
                   </label>
+                </section>
+
+                <section className="group">
+                  <div className="group-title">自动化：Webhook 与插件</div>
+                  <label className="field">
+                    <span>Webhook 地址（http/https，留空关闭）</span>
+                    <input
+                      className="input mono"
+                      value={draft.webhookUrl || ''}
+                      onChange={(event) => update('webhookUrl', event.target.value)}
+                      placeholder="https://hooks.example.com/localdm"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <div className="grid-2">
+                    <label className="field">
+                      <span>签名密钥（HMAC-SHA256，可选）</span>
+                      <input
+                        className="input mono"
+                        type="password"
+                        value={draft.webhookSecret || ''}
+                        onChange={(event) => update('webhookSecret', event.target.value)}
+                        placeholder="留空则不签名"
+                        autoComplete="off"
+                      />
+                      <span className="field-hint">
+                        签名头 X-LocalDM-Signature = sha256=HMAC(secret, timestamp + "." + body)。
+                      </span>
+                    </label>
+                    <label className="field">
+                      <span>触发事件（逗号分隔）</span>
+                      <input
+                        className="input mono"
+                        value={draft.webhookEvents || 'completed,failed'}
+                        onChange={(event) => update('webhookEvents', event.target.value)}
+                        placeholder="completed,failed,paused,cancelled,added"
+                        spellCheck={false}
+                      />
+                    </label>
+                  </div>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={draft.pluginsEnabled !== false}
+                      onChange={(event) => update('pluginsEnabled', event.target.checked)}
+                    />
+                    <span>启用本地沙箱插件（保存设置后生效）</span>
+                  </label>
+                  <div className="field-hint">
+                    插件目录位于应用数据目录的 plugins 子目录；插件在受限 vm 上下文运行，仅可返回 notify / copyTo / moveTo 动作。
+                  </div>
                 </section>
 
                 <section className="group">

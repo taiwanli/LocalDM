@@ -20,13 +20,15 @@ const payload = parseCaptureBody(
 );
 assert(payload.url === 'https://example.com/demo.zip', 'capture url parsed');
 
+const ftpPayload = parseCaptureBody(JSON.stringify({ kind: 'direct', url: 'ftp://x/y' }));
+assert(ftpPayload.url.startsWith('ftp://'), 'capture accepts ftp url');
 let rejected = false;
 try {
-  parseCaptureBody(JSON.stringify({ kind: 'direct', url: 'ftp://x/y' }));
+  parseCaptureBody(JSON.stringify({ kind: 'direct', url: 'file:///etc/passwd' }));
 } catch {
   rejected = true;
 }
-assert(rejected, 'capture rejects non-http url');
+assert(rejected, 'capture rejects non-remote-scheme url');
 
 const magnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=demo';
 assert(isMagnetUrl(magnet), 'magnet url helper');

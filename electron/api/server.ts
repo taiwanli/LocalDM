@@ -25,6 +25,11 @@ export interface LocalApiTaskHandlers {
     repeatWeekday?: number;
     repeatTime?: string;
     repeatCatchUp?: boolean;
+    mirrors?: string[];
+    btSelectFiles?: string;
+    btSeedRatio?: number;
+    btSeedTimeMin?: number;
+    btUploadLimitBps?: number;
   }) => Promise<unknown>;
   pause: (id: string) => Promise<void>;
   resume: (id: string) => Promise<void>;
@@ -60,6 +65,21 @@ export interface LocalApiDeps {
   /** External tool availability list. */
   tools?: () => Promise<unknown> | unknown;
   version?: () => string;
+  /** Automation rules CRUD/preview for CLI/MCP. */
+  rules?: {
+    list: () => unknown[];
+    save: (rule: unknown) => unknown;
+    remove: (id: string) => boolean;
+    saveAll: (rules: unknown) => unknown;
+    preview: (url: string, source?: string) => unknown;
+  };
+  /** Local sandboxed plugins list/reload. */
+  plugins?: {
+    list: () => unknown[];
+    reload: () => unknown[];
+  };
+  /** Dispatch a test webhook (resolves with delivery result). */
+  testWebhook?: () => Promise<unknown>;
 }
 
 const MEDIA_QUALITIES = new Set(['best', '2160', '1440', '1080', '720', '480', 'audio']);
@@ -434,6 +454,19 @@ export class LocalApiServer {
           repeatWeekday: typeof body.repeatWeekday === 'number' ? body.repeatWeekday : undefined,
           repeatTime: repeatTimeRaw,
           repeatCatchUp: parseOptionalBool(body.repeatCatchUp),
+          mirrors: Array.isArray(body.mirrors)
+            ? body.mirrors.filter((item): item is string => typeof item === 'string').slice(0, 8)
+            : undefined,
+          btSelectFiles: body.btSelectFiles ? String(body.btSelectFiles).slice(0, 120) : undefined,
+          btSeedRatio: Number.isFinite(Number(body.btSeedRatio)) && Number(body.btSeedRatio) > 0
+            ? Number(body.btSeedRatio)
+            : undefined,
+          btSeedTimeMin: Number.isFinite(Number(body.btSeedTimeMin)) && Number(body.btSeedTimeMin) > 0
+            ? Number(body.btSeedTimeMin)
+            : undefined,
+          btUploadLimitBps: Number.isFinite(Number(body.btUploadLimitBps)) && Number(body.btUploadLimitBps) > 0
+            ? Math.floor(Number(body.btUploadLimitBps))
+            : undefined,
         });
         this.json(res, 200, { ok: true, task });
       } catch (error) {
@@ -455,6 +488,106 @@ export class LocalApiServer {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         this.json(res, 400, { ok: false, error: message });
+      }
+      return;
+    }
+
+    if (pathname === '/rules') {
+      if (!this.deps.rules) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      if (method === 'GET') {
+        this.json(res, 200, { ok: true, rules: this.deps.rules.list() });
+        return;
+      }
+      if (method === 'PUT') {
+        try {
+          const body = JSON.parse((await this.readBody(req)) || '{}');
+          const rules = Array.isArray(body) ? body : body.rules;
+          this.json(res, 200, { ok: true, rules: this.deps.rules.saveAll(rules) });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.json(res, 400, { ok: false, error: message });
+        }
+        return;
+      }
+      if (method === 'POST') {
+        try {
+          const body = JSON.parse((await this.readBody(req)) || '{}') as Record<string, unknown>;
+          if (body.url) {
+            const result = this.deps.rules.preview(String(body.url), body.source ? String(body.source) : undefined);
+            this.json(res, 200, { ok: true, result });
+            return;
+          }
+          const result = this.deps.rules.save(body.rule || body);
+          this.json(res, 200, { ok: true, ...(result as Record<string, unknown>) });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.json(res, 400, { ok: false, error: message });
+        }
+        return;
+      }
+    }
+
+    const ruleMatch = pathname.match(/^\/rules\/([^/]+)$/);
+    if (ruleMatch && method === 'DELETE') {
+      if (!this.deps.rules) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      const id = safeDecode(ruleMatch[1]);
+      if (id === null) {
+        this.json(res, 400, { ok: false, error: 'bad_request' });
+        return;
+      }
+      const removed = this.deps.rules.remove(id);
+      this.json(res, removed ? 200 : 404, { ok: removed, error: removed ? undefined : 'rule_not_found' });
+      return;
+    }
+
+    if (pathname === '/plugins') {
+      if (!this.deps.plugins) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      if (method === 'GET') {
+        this.json(res, 200, { ok: true, plugins: this.deps.plugins.list() });
+        return;
+      }
+      if (method === 'POST') {
+        this.json(res, 200, { ok: true, plugins: this.deps.plugins.reload() });
+        return;
+      }
+    }
+
+    if (pathname === '/webhooks/test' && method === 'POST') {
+      if (!this.isAuthorized(req, 'strict')) {
+        this.json(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      if (!this.deps.testWebhook) {
+        this.json(res, 404, { ok: false, error: 'not_implemented' });
+        return;
+      }
+      try {
+        const result = await this.deps.testWebhook();
+        this.json(res, 200, { ok: true, result });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.json(res, 502, { ok: false, error: message });
       }
       return;
     }

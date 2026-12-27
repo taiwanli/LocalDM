@@ -1,5 +1,7 @@
 /** Shared types between Electron main and React renderer. */
 
+import type { RuleSource } from './rules';
+
 export type TaskStatus =
   | 'queued'
   | 'probing'
@@ -296,6 +298,25 @@ export interface DownloadTask {
   mediaSubtitles?: boolean;
   mediaThumbnail?: boolean;
   mediaAudioFormat?: MediaAudioFormat;
+  /** Origin of the task (manual/extension/RSS/API/protocol); used by the rule engine. */
+  source?: RuleSource;
+  /** First matched automation rule id/name at creation time. */
+  ruleId?: string;
+  ruleName?: string;
+  /** Validated fallback mirror URLs (aria2 multi-source route). */
+  mirrorUrls?: string[];
+  /** BitTorrent file selection (aria2 select-file syntax, e.g. "1,3-5"; empty = all). */
+  btSelectFiles?: string;
+  /** Per-task seeding policy overrides. */
+  btSeedRatio?: number;
+  btSeedTimeMin?: number;
+  btUploadLimitBps?: number;
+  /** Live upload/seeding metrics reported by aria2. */
+  btUploadSpeedBps?: number;
+  btShareRatio?: number;
+  btPiecesDone?: number;
+  btPiecesTotal?: number;
+  btSeeding?: boolean;
   /** Set when the finished file has the same SHA-256 as an earlier completed task. */
   duplicateOfTaskId?: string;
   duplicateCount?: number;
@@ -346,6 +367,16 @@ export interface CapturePayload {
   mediaAudioFormat?: MediaAudioFormat;
   /** Preferred yt-dlp quality when creating the task. */
   mediaQuality?: MediaQuality;
+  /** Origin of the capture; defaults to manual. */
+  source?: RuleSource;
+  /** Optional fallback mirror URLs validated before enqueue. */
+  mirrors?: string[];
+  /** Per-task BitTorrent file selection (e.g. "1,3-5"). */
+  btSelectFiles?: string;
+  /** Per-task seeding/upload overrides. */
+  btSeedRatio?: number;
+  btSeedTimeMin?: number;
+  btUploadLimitBps?: number;
 }
 
 export interface AppSettings {
@@ -372,6 +403,8 @@ export interface AppSettings {
   retryDelayMs: number;
   /** Cookie header applied to HuggingFace downloads. */
   hfCookie: string;
+  /** JSON map of per-site HTTP headers, e.g. {"example.com":{"Referer":"..."}}. */
+  siteHeaders: string;
   /** Bearer token for HuggingFace private/limited files. */
   hfToken: string;
   /** Close button / all-windows-closed minimizes to tray instead of quit. */
@@ -384,8 +417,26 @@ export interface AppSettings {
   enableBt: boolean;
   /** Extra BitTorrent trackers for magnets (newline separated; merged with built-in list). */
   btTrackers: string;
+  /** Optional HTTP(S) URL returning a tracker subscription list (plain lines or JSON). */
+  btTrackerSubscribeUrl: string;
   /** Fail magnet tasks stuck on metadata for this many seconds (0 = never). */
   btMetadataTimeoutSec: number;
+  /** Seed until share ratio reaches this value (0 = use seed time only). */
+  btSeedRatio: number;
+  /** Seed time after completion in minutes (0 = stop immediately). */
+  btSeedTimeMin: number;
+  /** Global BT upload cap in bytes/s (0 = unlimited). */
+  btUploadLimitBps: number;
+  /** Default file selection inside a torrent (aria2 select-file syntax; empty = all). */
+  btSelectFiles: string;
+  /** Webhook URL for task events (empty disables). */
+  webhookUrl: string;
+  /** HMAC-SHA256 secret for X-LocalDM-Signature (optional). */
+  webhookSecret: string;
+  /** Comma-separated webhook events: added,completed,failed,paused,cancelled. */
+  webhookEvents: string;
+  /** Enable local sandboxed post-download plugins. */
+  pluginsEnabled: boolean;
   /** UI accent (pixel-level theme customization). */
   accent: AccentPreference;
   /** Master switch: system/browser downloads default to LocalDM. */
@@ -491,13 +542,23 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxRetryCount: 2,
   retryDelayMs: 3000,
   hfCookie: '',
+  siteHeaders: '',
   hfToken: '',
   minimizeToTray: true,
   requireApiToken: true,
   aria2cPath: '',
   enableBt: true,
   btTrackers: '',
+  btTrackerSubscribeUrl: '',
   btMetadataTimeoutSec: 180,
+  btSeedRatio: 0,
+  btSeedTimeMin: 0,
+  btUploadLimitBps: 0,
+  btSelectFiles: '',
+  webhookUrl: '',
+  webhookSecret: '',
+  webhookEvents: 'completed,failed',
+  pluginsEnabled: true,
   accent: 'blue',
   systemTakeoverEnabled: false,
   clipboardTakeoverEnabled: false,

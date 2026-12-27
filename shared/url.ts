@@ -1,7 +1,60 @@
 export const MAX_URL_LENGTH = 2048;
 export const MAX_FILENAME_LENGTH = 180;
 
-const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
+const ALLOWED_PROTOCOLS = new Set([
+  'http:',
+  'https:',
+  'ftp:',
+  'ftps:',
+  'sftp:',
+  'webdav:',
+  'webdavs:',
+]);
+
+/** Protocols handled by aria2 (file protocols + WebDAV-over-HTTP). */
+export const REMOTE_FILE_PROTOCOLS = new Set(['ftp:', 'ftps:', 'sftp:', 'webdav:', 'webdavs:']);
+
+export function isRemoteProtocolUrl(raw: string): boolean {
+  try {
+    return REMOTE_FILE_PROTOCOLS.has(new URL(raw.trim()).protocol.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export interface ProtocolSource {
+  /** URI passed to aria2 (WebDAV schemes rewritten to HTTP/HTTPS). */
+  uri: string;
+  protocol: string;
+  user?: string;
+  password?: string;
+}
+
+/**
+ * Convert a user-supplied protocol URL into an aria2-friendly URI plus credentials.
+ * Credentials are removed from the URI and returned separately.
+ */
+export function prepareProtocolSource(raw: string): ProtocolSource {
+  const parsed = new URL(raw.trim());
+  const original = parsed.protocol.toLowerCase();
+  const user = parsed.username ? decodeURIComponent(parsed.username) : '';
+  const password = parsed.password ? decodeURIComponent(parsed.password) : '';
+  parsed.username = '';
+  parsed.password = '';
+  // URL.protocol cannot switch a non-special scheme (webdav:) to a special one (http:),
+  // so rebuild the URI from host/path instead of assigning parsed.protocol.
+  let uri = parsed.toString();
+  if (original === 'webdav:' || original === 'webdavs:') {
+    const mappedScheme = original === 'webdav:' ? 'http' : 'https';
+    uri = `${mappedScheme}://${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`;
+  }
+  return {
+    uri,
+    protocol: original,
+    ...(user ? { user } : {}),
+    ...(password ? { password } : {}),
+  };
+}
 
 const WINDOWS_RESERVED = new Set([
   'CON', 'PRN', 'AUX', 'NUL',

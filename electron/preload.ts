@@ -11,6 +11,7 @@ import type {
   LocalDmBridge,
   MenuAction,
   PlaylistProbeResult,
+  PluginInfo,
   ProxyTestResult,
   SubscriptionFeed,
   TaskImportResult,
@@ -19,6 +20,7 @@ import type {
   UpdateInfo,
   UpdateProgress,
 } from '../shared/ipc';
+import type { DownloadRule, RuleResolution, RuleSource } from '../shared/rules';
 
 const api: LocalDmBridge = {
   getBootstrap: () => ipcRenderer.invoke('app:getBootstrap') as Promise<BootstrapPayload>,
@@ -80,6 +82,8 @@ const api: LocalDmBridge = {
     ipcRenderer.invoke('app:downloadUpdate', asset) as Promise<UpdateDownloadResult>,
   openUpdateFile: (filePath: string) =>
     ipcRenderer.invoke('app:openUpdateFile', filePath) as Promise<void>,
+  installDownloadedUpdate: (filePath: string) =>
+    ipcRenderer.invoke('app:installUpdate', filePath) as Promise<void>,
   onUpdateProgress: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, progress: UpdateProgress) => listener(progress);
     ipcRenderer.on('update:progress', handler);
@@ -129,6 +133,24 @@ const api: LocalDmBridge = {
     ipcRenderer.invoke('dedupe:trash', paths) as Promise<number>,
   resetApiToken: () => ipcRenderer.invoke('api:resetToken') as Promise<string>,
   getApiAudit: () => ipcRenderer.invoke('api:getAudit') as Promise<ApiAuditEntry[]>,
+  listRules: () => ipcRenderer.invoke('rules:list') as Promise<DownloadRule[]>,
+  saveRule: (rule: DownloadRule) =>
+    ipcRenderer.invoke('rules:save', rule) as Promise<{ rule: DownloadRule; rules: DownloadRule[] }>,
+  removeRule: (id: string) => ipcRenderer.invoke('rules:remove', id) as Promise<boolean>,
+  saveAllRules: (rules: DownloadRule[]) =>
+    ipcRenderer.invoke('rules:saveAll', rules) as Promise<DownloadRule[]>,
+  previewRule: (url: string, source?: RuleSource) =>
+    ipcRenderer.invoke('rules:preview', url, source) as Promise<RuleResolution>,
+  listPlugins: () => ipcRenderer.invoke('plugins:list') as Promise<PluginInfo[]>,
+  reloadPlugins: () => ipcRenderer.invoke('plugins:reload') as Promise<PluginInfo[]>,
+  openPluginsDir: () => ipcRenderer.invoke('plugins:openDir') as Promise<void>,
+  updateTrackerSubscription: () =>
+    ipcRenderer.invoke('bt:updateTrackers') as Promise<{
+      url: string;
+      updatedAt: string;
+      count: number;
+      updated: boolean;
+    }>,
   pauseAllTasks: () => ipcRenderer.invoke('tasks:pauseAll') as Promise<number>,
   resumeAllTasks: () => ipcRenderer.invoke('tasks:resumeAll') as Promise<number>,
   clearFinishedTasks: () => ipcRenderer.invoke('tasks:clearFinished') as Promise<number>,

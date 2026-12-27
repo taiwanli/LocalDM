@@ -12,6 +12,7 @@ import { AboutDialog } from './components/AboutDialog';
 import { OnboardingDialog } from './components/OnboardingDialog';
 import { SubscriptionsDialog } from './components/SubscriptionsDialog';
 import { DuplicatesDialog } from './components/DuplicatesDialog';
+import { RulesDialog } from './components/RulesDialog';
 import { AmbientBackground } from './components/ui/AmbientBackground';
 import { Toast, type NoticeMessage } from './components/ui/Toast';
 import { Icon } from './components/ui/Icon';
@@ -75,6 +76,7 @@ export default function App() {
   const [subscriptions, setSubscriptions] = useState<SubscriptionFeed[]>([]);
   const [subsOpen, setSubsOpen] = useState(false);
   const [dupOpen, setDupOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
   const noticeTimer = useRef<number | null>(null);
 
   setUiLanguage(bootstrap?.settings.language ?? 'zh');
@@ -446,6 +448,7 @@ export default function App() {
           onCategory={setCategory}
           onOpenSubscriptions={() => setSubsOpen(true)}
           onOpenDuplicates={() => setDupOpen(true)}
+          onOpenRules={() => setRulesOpen(true)}
         />
         <TaskList
           tasks={pagedVisible}
@@ -634,6 +637,7 @@ export default function App() {
         />
       )}
       {dupOpen && <DuplicatesDialog onClose={() => setDupOpen(false)} />}
+      {rulesOpen && <RulesDialog onClose={() => setRulesOpen(false)} />}
       {onboardingOpen && bootstrap && (
         <OnboardingDialog
           downloadDir={bootstrap.settings.downloadDir}

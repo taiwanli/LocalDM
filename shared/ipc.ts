@@ -13,6 +13,16 @@ import type {
 import type { ToolInfo, ToolKind, ToolProgress } from './tools';
 import type { FeedDownloadMode } from './rss';
 import type { PlaylistInfo } from './media';
+import type { DownloadRule, RuleResolution, RuleSource } from './rules';
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  hooks: string[];
+  enabled: boolean;
+  error?: string;
+}
 
 export interface AboutInfo {
   version: string;
@@ -105,6 +115,12 @@ export interface AddTaskOptions {
   repeatWeekday?: number;
   repeatTime?: string;
   repeatCatchUp?: boolean;
+  /** Optional fallback mirrors for the same file. */
+  mirrors?: string[];
+  btSelectFiles?: string;
+  btSeedRatio?: number;
+  btSeedTimeMin?: number;
+  btUploadLimitBps?: number;
 }
 
 export interface PlaylistProbeResult {
@@ -245,6 +261,8 @@ export interface LocalDmBridge {
   /** Download a release installer asset and verify its SHA-256 when checksums are published. */
   downloadUpdate: (asset: UpdateAssetInfo) => Promise<UpdateDownloadResult>;
   openUpdateFile: (filePath: string) => Promise<void>;
+  /** Run a verified installer silently, quit, and relaunch after install (Windows). */
+  installDownloadedUpdate: (filePath: string) => Promise<void>;
   onUpdateProgress: (listener: (progress: UpdateProgress) => void) => () => void;
   onUpdateAvailable: (listener: (info: UpdateInfo) => void) => () => void;
   /** Export task records to a JSON file chosen by the user; returns the saved path or null. */
@@ -264,6 +282,15 @@ export interface LocalDmBridge {
   trashDuplicateFiles: (paths: string[]) => Promise<number>;
   resetApiToken: () => Promise<string>;
   getApiAudit: () => Promise<ApiAuditEntry[]>;
+  listRules: () => Promise<DownloadRule[]>;
+  saveRule: (rule: DownloadRule) => Promise<{ rule: DownloadRule; rules: DownloadRule[] }>;
+  removeRule: (id: string) => Promise<boolean>;
+  saveAllRules: (rules: DownloadRule[]) => Promise<DownloadRule[]>;
+  previewRule: (url: string, source?: RuleSource) => Promise<RuleResolution>;
+  listPlugins: () => Promise<PluginInfo[]>;
+  reloadPlugins: () => Promise<PluginInfo[]>;
+  openPluginsDir: () => Promise<void>;
+  updateTrackerSubscription: () => Promise<{ url: string; updatedAt: string; count: number; updated: boolean }>;
   pauseAllTasks: () => Promise<number>;
   resumeAllTasks: () => Promise<number>;
   clearFinishedTasks: () => Promise<number>;

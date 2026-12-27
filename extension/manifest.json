@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LocalDM 资源嗅探",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "LocalDM 浏览器助手：强化资源嗅探、悬浮下载、右键送入本机、下载接管提示。",
   "icons": {
     "16": "icons/icon16.png",
@@ -29,7 +29,6 @@
     "contextMenus",
     "storage",
     "tabs",
-    "activeTab",
     "notifications"
   ],
   "host_permissions": ["<all_urls>", "http://127.0.0.1/*", "http://localhost/*"],

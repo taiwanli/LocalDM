@@ -51,6 +51,7 @@ run('npx', [
   'scripts/smoke-taskquery.ts',
   'scripts/smoke-v12.ts',
   'scripts/smoke-v13.ts',
+  'scripts/smoke-v17.ts',
   'scripts/local-test-server.ts',
   '--outDir',
   'dist-smoke',
@@ -88,5 +89,6 @@ run('node', ['dist-smoke/scripts/smoke-postcomplete.js']);
 run('node', ['dist-smoke/scripts/smoke-taskquery.js']);
 run('node', ['dist-smoke/scripts/smoke-v12.js']);
 run('node', ['dist-smoke/scripts/smoke-v13.js']);
+run('node', ['dist-smoke/scripts/smoke-v17.js']);
 console.log('smoke-all: OK');
 void tsx;

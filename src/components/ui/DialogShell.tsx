@@ -83,6 +83,8 @@ export function DialogShell({
       closeButton={false}
       dismissible={dismissible && !busy}
       size={size}
+      role="dialog"
+      aria-modal="true"
       aria-label={label}
       className={['ldm-modal', className].filter(Boolean).join(' ')}
       style={style}

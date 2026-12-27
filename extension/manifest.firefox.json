@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "LocalDM 资源嗅探",
+  "version": "0.4.0",
+  "description": "LocalDM 浏览器助手（Firefox 版）：资源嗅探、悬浮下载、右键送入本机、批量资源面板。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "LocalDM 嗅探",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "permissions": [
+    "webRequest",
+    "downloads",
+    "contextMenus",
+    "storage",
+    "tabs",
+    "notifications"
+  ],
+  "host_permissions": ["<all_urls>", "http://127.0.0.1/*", "http://localhost/*"],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "localdm@taiwanli.github.io",
+      "strict_min_version": "115.0"
+    }
+  }
+}

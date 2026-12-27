@@ -42,7 +42,9 @@ export function parseCaptureBody(raw: string): CapturePayload {
     typeof urlRaw === 'string' &&
     (magnet ? urlRaw.length <= 4096 : isAllowedDownloadUrl(urlRaw));
   if (!urlOk || typeof payload.url !== 'string') {
-    throw new Error('[capture] url must be http(s) or magnet and within length limit');
+    throw new Error(
+      '[capture] url must be http(s)/ftp/ftps/sftp/webdav/webdavs/magnet and within length limit',
+    );
   }
   const kind = (payload.kind ?? 'direct') as MediaKind;
   if (!ALLOWED_KINDS.has(kind)) {
@@ -68,6 +70,32 @@ export function parseCaptureBody(raw: string): CapturePayload {
               .slice(0, 20)
               .map(([key, value]) => [key.slice(0, 64), String(value).slice(0, 2000)]),
           )
+        : undefined,
+    saveDir:
+      typeof payload.saveDir === 'string' && payload.saveDir.trim()
+        ? payload.saveDir.trim().slice(0, 1024)
+        : undefined,
+    startPaused: payload.startPaused === true ? true : undefined,
+    priority: payload.priority === 0 || payload.priority === 2 ? payload.priority : undefined,
+    source: 'browser',
+    mirrors: Array.isArray(payload.mirrors)
+      ? payload.mirrors
+          .filter((item): item is string => typeof item === 'string' && isAllowedDownloadUrl(item))
+          .slice(0, 8)
+      : undefined,
+    btSelectFiles:
+      typeof payload.btSelectFiles === 'string' ? payload.btSelectFiles.slice(0, 120) : undefined,
+    btSeedRatio:
+      Number.isFinite(Number(payload.btSeedRatio)) && Number(payload.btSeedRatio) > 0
+        ? Number(payload.btSeedRatio)
+        : undefined,
+    btSeedTimeMin:
+      Number.isFinite(Number(payload.btSeedTimeMin)) && Number(payload.btSeedTimeMin) > 0
+        ? Number(payload.btSeedTimeMin)
+        : undefined,
+    btUploadLimitBps:
+      Number.isFinite(Number(payload.btUploadLimitBps)) && Number(payload.btUploadLimitBps) > 0
+        ? Math.floor(Number(payload.btUploadLimitBps))
         : undefined,
   };
 }

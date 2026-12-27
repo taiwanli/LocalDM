@@ -75,7 +75,17 @@ function payloadFor(item, tab) {
     pageUrl: tab?.url || item.url,
     title: tab?.title || item.title || '',
     suggestedFilename: item.filename,
+    source: 'browser',
   };
+}
+
+function formatBytes(value) {
+  const n = Number(value || 0);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GB`;
 }
 
 function updateSelectionUi() {
@@ -147,7 +157,8 @@ function renderList(tab) {
     const cat = resourceCategory(item);
     const catLabel = cat === 'video' ? '视频' : cat === 'audio' ? '音频' : '文件';
     const src = item.source ? ` · ${item.source}` : '';
-    url.textContent = `[${catLabel}] ${(item.filename || item.url || '') + src}`;
+    const size = formatBytes(item.bytes);
+    url.textContent = `[${catLabel}] ${(item.filename || item.url || '') + src + (size ? ` · ${size}` : '')}`;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = '下载';

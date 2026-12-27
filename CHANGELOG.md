@@ -5,6 +5,37 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.7.0] - 2026-12-27
+
+### Added
+- **下载规则引擎（v1.5.0）**：按 URL 后缀、主机、来源、大小上下限、类型与优先级自动匹配规则；支持保存目录、文件名模板（`{name}` / `{ext}` / `{date}` / `{index}` / `{host}`）、分类、队列优先级、限速与镜像列表；规则可在侧栏“下载规则”管理，并可通过 API `/rules`、CLI 与 MCP 维护
+- **协议与镜像补全（v1.6.0）**：新增 FTP / FTPS / SFTP / WebDAV / WebDAVS 下载支持（经 aria2c 协议引擎），支持多镜像顺序回退；HTTP 链接内嵌凭据自动转换为 Basic Authorization 并从 URL 移除；支持按站点自定义请求头（屏蔽 `Host`、`Content-Length` 等危险头，通配子域逐头覆盖）
+- **BT 能力补全（v1.6.0）**：支持 Tracker 订阅地址抓取、解析、缓存与手动刷新（缓存 24 小时，合并手动 Tracker）；支持默认做种比例、做种时长、上传限速、BT 文件选择与分片进度指标
+- **Webhook 通知（v1.7.0）**：任务完成、失败、暂停、取消事件可投递到指定 URL；使用 `X-LocalDM-Event`、`X-LocalDM-Timestamp` 与 HMAC-SHA256 签名头 `X-LocalDM-Signature`；设置页提供测试投递
+- **插件接口（v1.7.0）**：从 `<userData>/LocalDM/plugins/<id>/manifest.json` + `entry.js` 加载同步 hook（`onTaskAdded` / `onTaskCompleted` / `onTaskFailed`）；插件可返回通知、复制或移动完成文件；使用 `node:vm` 受限上下文、代码生成禁用与执行超时（非强安全沙箱）
+- **CLI 与 MCP（v1.7.0）**：新增零依赖 `localdm` 命令行与 stdio JSON-RPC `localdm-mcp` 服务，覆盖状态、任务增删改查、暂停/恢复/重试、规则管理、插件查看/重载、设置与 Webhook 测试
+- **浏览器扩展 2.0（v1.5.0）**：扩展版本升至 0.4.0，支持 Chrome 与 Firefox 清单构建；新增 `npm run build:extension` 输出两个浏览器 zip 包
+- **发布/更新闭环（v1.5.0）**：关于页支持下载并静默安装更新，安装后自动重启应用
+- **站点请求头与 Tracker 设置 UI**：设置页新增 Tracker 订阅、BT 做种与上传限制、Webhook、插件开关、站点自定义请求头 JSON 配置
+
+### Changed
+- 任务创建 API `POST /tasks` 支持 `mirrors`、`btSelectFiles`、`btSeedRatio`、`btSeedTimeMin`、`btUploadLimitBps`；新增 `/rules`、`/plugins`、`/webhooks/test` 端点
+- `TaskPriority` 统一为 `0=高 / 1=普通 / 2=低`
+- 弹窗组件补齐显式 `role="dialog"` 与 `aria-modal`，修复端到端测试的选择器断言
+- 版本号升至 1.7.0
+
+### Fixed
+- 修复 `webdav://` / `webdavs://` 转换为 HTTP 协议时直接赋值 `URL.protocol` 不生效的问题
+- 修复 aria2 状态解析中重复 `uploadSpeed` 字段导致的编译错误
+- 修复 BT 下载自定义保存目录被忽略的问题（保存目录优先取任务保存路径的父目录）
+- 修复协议下载仅在镜像与主 URL 同主机时转发任务请求头的问题，避免 Cookie / Authorization 泄露到第三方镜像
+
+### Limitations
+- 未实现 UPnP / NAT-PMP 端口映射（aria2 本身无对应参数）
+- Tracker 订阅在启动、保存设置或手动刷新时更新，并按 24 小时缓存判断新鲜度，尚无独立后台定时器
+- 插件 hook 仅支持同步执行，不支持异步 Promise
+- 代码签名、浏览器商店上架审核与真实公网 FTP / SFTP / WebDAV / BT 联调需外部环境，本地未自动化验证
+
 ## [1.4.0] - 2026-12-25
 
 ### Changed

@@ -61,6 +61,7 @@ export function AboutDialog({ about, appName, apiToken, updateChannel = 'stable'
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [downloaded, setDownloaded] = useState<UpdateDownloadResult | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
 
   useEffect(() => {
     const bridge = window.localdm;
@@ -111,6 +112,19 @@ export function AboutDialog({ about, appName, apiToken, updateChannel = 'stable'
       setDownloadError(error instanceof Error ? error.message : String(error));
     } finally {
       setDownloading(false);
+    }
+  };
+
+  const installUpdate = async () => {
+    const bridge = window.localdm;
+    if (!bridge?.installDownloadedUpdate || !downloaded || installing) return;
+    setInstalling(true);
+    setDownloadError(null);
+    try {
+      await bridge.installDownloadedUpdate(downloaded.path);
+    } catch (error: unknown) {
+      setDownloadError(error instanceof Error ? error.message : String(error));
+      setInstalling(false);
     }
   };
 
@@ -227,8 +241,20 @@ export function AboutDialog({ about, appName, apiToken, updateChannel = 'stable'
               )}
               <div className="mono about-sha">SHA-256: {downloaded.sha256}</div>
               <div className="about-update-row">
+                {!downloaded.portable && (
+                  <AppButton
+                    variant="primary"
+                    size="md"
+                    icon={<Icon name="download" size={14} />}
+                    loading={installing}
+                    disabled={installing}
+                    onClick={() => void installUpdate()}
+                  >
+                    {installing ? t('正在安装…') : t('静默安装并重启')}
+                  </AppButton>
+                )}
                 <AppButton
-                  variant="primary"
+                  variant={downloaded.portable ? 'primary' : 'glass'}
                   size="md"
                   icon={<Icon name="folderOpen" size={14} />}
                   onClick={() => void window.localdm?.openUpdateFile(downloaded.path)}

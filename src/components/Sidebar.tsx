@@ -14,6 +14,7 @@ interface Props {
   onCategory: (c: Category | null) => void;
   onOpenSubscriptions?: () => void;
   onOpenDuplicates?: () => void;
+  onOpenRules?: () => void;
 }
 
 const BUCKETS: { id: StatusBucket; label: string; icon: IconName }[] = [
@@ -41,6 +42,7 @@ export function Sidebar({
   onCategory,
   onOpenSubscriptions,
   onOpenDuplicates,
+  onOpenRules,
 }: Props) {
   return (
     <aside className="sidebar-slot">
@@ -101,9 +103,15 @@ export function Sidebar({
           );
         })}
 
-        {(onOpenSubscriptions || onOpenDuplicates) && (
+        {(onOpenSubscriptions || onOpenDuplicates || onOpenRules) && (
           <>
             <div className="section-label">{t('工具')}</div>
+            {onOpenRules && (
+              <button type="button" className="side-item" onClick={onOpenRules}>
+                <Icon name="sparkles" size={16} className="side-icon" />
+                <span className="side-label">{t('下载规则')}</span>
+              </button>
+            )}
             {onOpenSubscriptions && (
               <button type="button" className="side-item" onClick={onOpenSubscriptions}>
                 <Icon name="rss" size={16} className="side-icon" />

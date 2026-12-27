@@ -18,6 +18,12 @@ export interface TorrentProgress {
   etaSeconds: number | null;
   connections?: number;
   seeders?: number;
+  uploadSpeedBps?: number;
+  uploadBytes?: number;
+  shareRatio?: number;
+  seeding?: boolean;
+  piecesDone?: number;
+  piecesTotal?: number;
 }
 
 export interface TorrentDownloadCallbacks {
@@ -41,6 +47,14 @@ export interface TorrentDownloadOptions {
   extraTrackers?: string[];
   /** Fail when magnet stays at metadata 0B for this many ms (default 180s) */
   metadataTimeoutMs?: number;
+  /** Minutes to seed after completion (0 disables seeding). */
+  seedTimeMin?: number;
+  /** Stop seeding when share ratio reaches this value (0 = no ratio cap). */
+  seedRatio?: number;
+  /** Per-task upload cap in bytes/s (0 = unlimited). */
+  uploadLimitBps?: number;
+  /** aria2 select-file syntax, e.g. "1,3-5" (empty = all files). */
+  selectFiles?: string;
 }
 
 export const MAGNET_PUBLIC_TRACKERS = [
@@ -147,12 +161,51 @@ export function buildAria2DaemonArgs(options: {
   return args;
 }
 
+/** Normalize a select-file expression; returns "" when invalid/empty. */
+export function normalizeSelectFiles(raw: string | undefined): string {
+  const cleaned = String(raw || '')
+    .replace(/\s+/g, '')
+    .replace(/[，、]/g, ',');
+  if (!cleaned) return '';
+  if (!/^[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*$/.test(cleaned)) return '';
+  return cleaned;
+}
+
+function applySeedingOptions(
+  target: Record<string, string> | string[],
+  options: Pick<TorrentDownloadOptions, 'seedTimeMin' | 'seedRatio' | 'uploadLimitBps' | 'selectFiles'>,
+  asArgs: boolean,
+): void {
+  const push = (key: string, value: string) => {
+    if (asArgs) (target as string[]).push(`--${key}=${value}`);
+    else (target as Record<string, string>)[key] = value;
+  };
+  const time = Math.max(0, Math.min(10080, Math.floor(options.seedTimeMin || 0)));
+  const ratio = Math.max(0, Math.min(100, Number(options.seedRatio || 0)));
+  if (time > 0 && ratio > 0) {
+    push('seed-time', String(time));
+    push('seed-ratio', String(ratio));
+  } else if (time > 0) {
+    push('seed-time', String(time));
+    push('seed-ratio', '0.0');
+  } else if (ratio > 0) {
+    // aria2 ends seeding when either condition holds; -1 time leaves ratio as the only stop.
+    push('seed-time', '-1');
+    push('seed-ratio', String(ratio));
+  } else {
+    push('seed-time', '0');
+  }
+  const upload = Math.max(0, Math.floor(options.uploadLimitBps || 0));
+  if (upload > 0) push('max-upload-limit', String(upload));
+  const selectFiles = normalizeSelectFiles(options.selectFiles);
+  if (selectFiles) push('select-file', selectFiles);
+}
+
 /** Per-task RPC option map (aria2 changeOption / addUri options). */
 export function buildBtRpcTaskOptions(options: TorrentDownloadOptions): Record<string, string> {
   const trackers = mergeTrackers(options.extraTrackers);
   const opts: Record<string, string> = {
     dir: options.saveDir,
-    'seed-time': '0',
     'bt-max-peers': '128',
     'bt-request-peer-speed-limit': '50K',
     'bt-save-metadata': 'true',
@@ -160,6 +213,7 @@ export function buildBtRpcTaskOptions(options: TorrentDownloadOptions): Record<s
     'follow-torrent': 'true',
     'bt-tracker': trackers.join(','),
   };
+  applySeedingOptions(opts, options, false);
   if (options.limitRateBps && options.limitRateBps > 0) {
     // Per-task cap: max-overall-download-limit would throttle every other BT task too.
     opts['max-download-limit'] = String(Math.floor(options.limitRateBps));
@@ -177,7 +231,6 @@ export function buildAria2Args(options: TorrentDownloadOptions): string[] {
     : path.join(process.env.LOCALAPPDATA || process.env.HOME || '.', 'LocalDM', 'aria2');
   const args = [
     '--continue=true',
-    '--seed-time=0',
     '--max-overall-download-limit=' +
       (options.limitRateBps && options.limitRateBps > 0
         ? String(Math.floor(options.limitRateBps))
@@ -192,6 +245,7 @@ export function buildAria2Args(options: TorrentDownloadOptions): string[] {
   ];
   const proxy = (options.proxy || '').trim();
   if (proxy) args.push('--all-proxy=' + proxy);
+  applySeedingOptions(args, options, true);
   if (isMagnetUrl(options.source) || options.source.endsWith('.torrent')) {
     args.push(
       '--enable-dht=true',
@@ -232,6 +286,21 @@ export function parseAria2ProgressLine(line: string): TorrentProgress | null {
     connections: cn ? Number(cn[1]) : undefined,
     seeders: sd ? Number(sd[1]) : undefined,
   };
+}
+
+/** Count set bits in aria2's hex bitfield string (capped at numPieces). */
+export function countBitfieldPieces(bitfield: string | undefined, totalPieces: number): number {
+  const hex = String(bitfield || '').trim().toLowerCase();
+  if (!hex || !/^[0-9a-f]+$/.test(hex) || totalPieces <= 0) return 0;
+  let set = 0;
+  for (const ch of hex) {
+    const n = parseInt(ch, 16);
+    if (n & 8) set += 1;
+    if (n & 4) set += 1;
+    if (n & 2) set += 1;
+    if (n & 1) set += 1;
+  }
+  return Math.min(totalPieces, set);
 }
 
 function toBytes(value: number, unit: string): number {
@@ -288,6 +357,10 @@ interface Aria2TellStatus {
   uploadSpeed: string;
   connections?: string;
   numSeeders?: string;
+  uploadLength?: string;
+  seeder?: string;
+  bitfield?: string;
+  numPieces?: string;
   files?: { path: string; completedLength: string; length: string }[];
   errorMessage?: string;
   followedBy?: string[];
@@ -718,17 +791,28 @@ export class TorrentEngine {
             const speedBps = Number(st.downloadSpeed || 0);
             const connections = Number(st.connections || 0);
             const seeders = Number(st.numSeeders || 0);
+            const uploadSpeedBps = Number(st.uploadSpeed || 0);
+            const uploadBytes = Number(st.uploadLength || 0);
+            const piecesTotal = Number(st.numPieces || 0);
+            const piecesDone = countBitfieldPieces(st.bitfield, piecesTotal);
+            const seeding = st.seeder === 'true';
             if (doneBytes > 0 || totalBytes > 0) sawBytes = true;
             lastProgress = {
               doneBytes,
               totalBytes: totalBytes || doneBytes,
               speedBps,
               etaSeconds:
-                speedBps > 0 && totalBytes > doneBytes
+                !seeding && speedBps > 0 && totalBytes > doneBytes
                   ? Math.ceil((totalBytes - doneBytes) / speedBps)
                   : null,
               connections,
               seeders,
+              uploadSpeedBps,
+              uploadBytes,
+              shareRatio: doneBytes > 0 ? uploadBytes / doneBytes : 0,
+              seeding,
+              piecesDone,
+              piecesTotal,
             };
             callbacks.onProgress(lastProgress);
             if (st.status === 'complete') {
