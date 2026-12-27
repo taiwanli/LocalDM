@@ -44,6 +44,9 @@ jobs:
       - name: Build app for E2E
         run: npm run build
 
+      - name: Install Electron runtime
+        run: npx install-electron
+
       - name: Electron E2E
         run: npm run e2e
         env:

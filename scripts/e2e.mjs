@@ -5,7 +5,7 @@
  * then drives the renderer through the DevTools protocol to verify the preload bridge,
  * the new v1.3 IPC surface, and basic UI boot. Requires `npm run build` first.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -79,6 +79,15 @@ async function main() {
   }
   if (!fs.existsSync(path.join(root, 'dist-electron', 'electron', 'main.js'))) {
     throw new Error('[e2e] dist-electron/electron/main.js missing; run npm run build first');
+  }
+  if (!fs.existsSync(electronExe)) {
+    // Electron 44 no longer downloads its runtime in postinstall; fetch it on demand.
+    const installer = path.join(root, 'node_modules', 'electron', 'install.js');
+    console.log('[e2e] Electron runtime missing, installing with install.js');
+    const res = spawnSync(process.execPath, [installer], { cwd: root, stdio: 'inherit' });
+    if (res.status !== 0 || !fs.existsSync(electronExe)) {
+      throw new Error('[e2e] Electron runtime install failed (run npx install-electron manually)');
+    }
   }
   await fsp.rm(userData, { recursive: true, force: true });
   await fsp.mkdir(userData, { recursive: true });
